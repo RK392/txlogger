@@ -146,6 +146,83 @@ func TestT7SpecialPublisher(t *testing.T) {
 	}
 }
 
+// TestT7CylinderCounterSplit checks that KnkDetAdap.KnkCntCyl (8 bytes) and
+// MissfAdap.MissfCntCyl (12 bytes on 6-cyl-padded binaries) are split into four
+// unsigned 16-bit per-cylinder ebus channels, publish their sum under the base
+// symbol name, and expand into four integer log channels in buildChannels.
+func TestT7CylinderCounterSplit(t *testing.T) {
+	knk := &symbol.Symbol{Name: "KnkDetAdap.KnkCntCyl", Number: 10, Length: 8}
+	missf := &symbol.Symbol{Name: "MissfAdap.MissfCntCyl", Number: 11, Length: 12}
+
+	bl := newTestBase(t, Config{Symbols: []*symbol.Symbol{knk, missf}})
+	publish := bl.t7SpecialPublisher()
+
+	knkCyl := make([]*ebusValues, 4)
+	for i, name := range knkCntCylNames {
+		knkCyl[i] = collectEbus(t, name)
+	}
+	knkTotal := collectEbus(t, knk.Name)
+
+	missfCyl := make([]*ebusValues, 4)
+	for i, name := range missfCntCylNames {
+		missfCyl[i] = collectEbus(t, name)
+	}
+	missfTotal := collectEbus(t, missf.Name)
+
+	_ = knk.SetData([]byte{0x00, 0x05, 0x00, 0x0A, 0x01, 0x00, 0xFF, 0xFE}) // 5, 10, 256, 65534
+	if !publish(knk) {
+		t.Fatal("KnkDetAdap.KnkCntCyl not handled")
+	}
+	for i, want := range []float64{5, 10, 256, 65534} {
+		if got, ok := knkCyl[i].last(); !ok || got != want {
+			t.Errorf("knock cyl %d = %v, want %v", i+1, got, want)
+		}
+	}
+	if got, ok := knkTotal.last(); !ok || got != 65805 {
+		t.Errorf("knock total = %v, want 65805", got)
+	}
+
+	_ = missf.SetData([]byte{0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00})
+	if !publish(missf) {
+		t.Fatal("MissfAdap.MissfCntCyl (12 bytes) not handled")
+	}
+	for i, want := range []float64{1, 2, 3, 4} {
+		if got, ok := missfCyl[i].last(); !ok || got != want {
+			t.Errorf("misfire cyl %d = %v, want %v", i+1, got, want)
+		}
+	}
+	if got, ok := missfTotal.last(); !ok || got != 10 {
+		t.Errorf("misfire total = %v, want 10", got)
+	}
+
+	short := &symbol.Symbol{Name: "MissfAdap.MissfCntCyl", Length: 4}
+	_ = short.SetData([]byte{0, 1, 0, 2})
+	if publish(short) {
+		t.Fatal("4-byte misfire symbol should not be handled")
+	}
+
+	channels := bl.buildChannels()
+	gotCols := make(map[string]string, len(channels))
+	for _, ch := range channels {
+		gotCols[ch.Name] = ch.String()
+	}
+	wantCols := map[string]string{
+		"KnkDetAdap.KnkCntCyl.Cyl1":  "5",
+		"KnkDetAdap.KnkCntCyl.Cyl2":  "10",
+		"KnkDetAdap.KnkCntCyl.Cyl3":  "256",
+		"KnkDetAdap.KnkCntCyl.Cyl4":  "65534",
+		"MissfAdap.MissfCntCyl.Cyl1": "1",
+		"MissfAdap.MissfCntCyl.Cyl2": "2",
+		"MissfAdap.MissfCntCyl.Cyl3": "3",
+		"MissfAdap.MissfCntCyl.Cyl4": "4",
+	}
+	for name, want := range wantCols {
+		if got, ok := gotCols[name]; !ok || got != want {
+			t.Errorf("channel %s = %q (present=%v), want %q", name, got, ok, want)
+		}
+	}
+}
+
 // The broadcast listener decodes subscribed broadcast frames into the
 // sysvars until its context ends.
 func TestT7BroadcastListener(t *testing.T) {

@@ -1,6 +1,7 @@
 package datalogger
 
 import (
+	"encoding/binary"
 	"math"
 	"strconv"
 
@@ -52,6 +53,24 @@ func newSymbolChannel(sym *symbol.Symbol) Channel {
 		Name:      sym.Name,
 		read:      sym.Float64,
 		appendFmt: symbolFormat(sym.Correctionfactor),
+	}
+}
+
+// newUint16OffsetChannel reads a big-endian unsigned 16-bit integer at byte
+// offset within sym's raw payload, used for T7 per-cylinder counter arrays.
+func newUint16OffsetChannel(name string, sym *symbol.Symbol, offset int) Channel {
+	return Channel{
+		Name: name,
+		read: func() float64 {
+			data := sym.Bytes()
+			if len(data) < offset+2 {
+				return 0
+			}
+			return float64(binary.BigEndian.Uint16(data[offset:]))
+		},
+		appendFmt: func(dst []byte, v float64) []byte {
+			return strconv.AppendFloat(dst, v, 'f', 0, 64)
+		},
 	}
 }
 

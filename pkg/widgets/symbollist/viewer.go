@@ -16,6 +16,7 @@ import (
 	"fyne.io/fyne/v2/widget"
 	symbol "github.com/roffe/ecusymbol"
 	"github.com/roffe/txlogger/pkg/colors"
+	"github.com/roffe/txlogger/pkg/datalogger"
 	"github.com/roffe/txlogger/pkg/ebus"
 	"github.com/roffe/txlogger/pkg/presets"
 	txtheme "github.com/roffe/txlogger/pkg/theme"
@@ -185,7 +186,7 @@ func (v *Viewer) newSymbolnameTypeahead() {
 		}
 		var results []string
 		for _, sym := range v.fw.Symbols() {
-			if sym.Length > 8 {
+			if sym.Length > 8 && !datalogger.IsT7CylinderSymbol(sym.Name) {
 				continue
 			}
 			if strings.Contains(strings.ToLower(sym.Name), strings.ToLower(s)) {

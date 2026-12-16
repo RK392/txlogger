@@ -191,6 +191,12 @@ func (bl *BaseLogger) buildChannels() []Channel {
 		if sym.Number < 0 {
 			continue
 		}
+		if cylNames := T7CylinderChannelNames(sym.Name); len(cylNames) > 0 && sym.Length >= 8 {
+			for cyl, name := range cylNames {
+				channels = append(channels, newUint16OffsetChannel(name, sym, cyl*2))
+			}
+			continue
+		}
 		channels = append(channels, newSymbolChannel(sym))
 	}
 	return channels

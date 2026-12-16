@@ -1,6 +1,7 @@
 package symbollist
 
 import (
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -101,4 +102,29 @@ churn:
 			}
 		}
 	})
+}
+
+func TestNamesExpandsT7CylinderCounters(t *testing.T) {
+	test.NewApp()
+	w := New(&Config{Symbols: []*symbol.Symbol{
+		{Name: "KnkDetAdap.KnkCntCyl", Length: 8},
+		{Name: "MissfAdap.MissfCntCyl", Length: 12},
+	}})
+	names := w.Names()
+	for _, want := range []string{
+		"KnkDetAdap.KnkCntCyl",
+		"KnkDetAdap.KnkCntCyl.Cyl1",
+		"KnkDetAdap.KnkCntCyl.Cyl2",
+		"KnkDetAdap.KnkCntCyl.Cyl3",
+		"KnkDetAdap.KnkCntCyl.Cyl4",
+		"MissfAdap.MissfCntCyl",
+		"MissfAdap.MissfCntCyl.Cyl1",
+		"MissfAdap.MissfCntCyl.Cyl2",
+		"MissfAdap.MissfCntCyl.Cyl3",
+		"MissfAdap.MissfCntCyl.Cyl4",
+	} {
+		if !slices.Contains(names, want) {
+			t.Errorf("Names() missing %q: %v", want, names)
+		}
+	}
 }

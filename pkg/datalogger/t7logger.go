@@ -423,15 +423,40 @@ func newDisplProtADConverterT7(wbl WidebandConfig) func(float64) float64 {
 }
 */
 
-var ignOffsetCylNames = [4]string{"IgnKnk.fi_Offset.Cyl1", "IgnKnk.fi_Offset.Cyl2", "IgnKnk.fi_Offset.Cyl3", "IgnKnk.fi_Offset.Cyl4"}
+var (
+	ignOffsetCylNames = [4]string{"IgnKnk.fi_Offset.Cyl1", "IgnKnk.fi_Offset.Cyl2", "IgnKnk.fi_Offset.Cyl3", "IgnKnk.fi_Offset.Cyl4"}
+	knkCntCylNames    = [4]string{"KnkDetAdap.KnkCntCyl.Cyl1", "KnkDetAdap.KnkCntCyl.Cyl2", "KnkDetAdap.KnkCntCyl.Cyl3", "KnkDetAdap.KnkCntCyl.Cyl4"}
+	missfCntCylNames  = [4]string{"MissfAdap.MissfCntCyl.Cyl1", "MissfAdap.MissfCntCyl.Cyl2", "MissfAdap.MissfCntCyl.Cyl3", "MissfAdap.MissfCntCyl.Cyl4"}
+)
+
+// IsT7CylinderSymbol reports whether name is a T7 per-cylinder array symbol
+// that txlogger splits into individual cylinder channels.
+func IsT7CylinderSymbol(name string) bool {
+	return len(T7CylinderChannelNames(name)) > 0
+}
+
+// T7CylinderChannelNames returns the per-cylinder channel names for a T7
+// per-cylinder array symbol, or nil if name is not one.
+func T7CylinderChannelNames(name string) []string {
+	switch name {
+	case "KnkDetAdap.KnkCntCyl":
+		return knkCntCylNames[:]
+	case "MissfAdap.MissfCntCyl":
+		return missfCntCylNames[:]
+	default:
+		return nil
+	}
+}
 
 // t7SpecialPublisher returns fn(sym) that publishes T7 symbols needing custom
-// decoding (per-cylinder ignition offsets, the AD scanner input) and reports
-// whether it handled sym; otherwise the caller publishes sym.Float64().
+// decoding (per-cylinder ignition offsets, per-cylinder knock/misfire counters,
+// the AD scanner input) and reports whether it handled sym; otherwise the
+// caller publishes sym.Float64().
 func (bl *BaseLogger) t7SpecialPublisher() func(s *symbol.Symbol) bool {
 	adScanner := bl.adScannerFunc()
 	return func(s *symbol.Symbol) bool {
-		if s.Name == "IgnKnk.fi_Offset" {
+		switch s.Name {
+		case "IgnKnk.fi_Offset":
 			data := s.Bytes()
 			if len(data) != 8 {
 				return false
@@ -439,6 +464,19 @@ func (bl *BaseLogger) t7SpecialPublisher() func(s *symbol.Symbol) bool {
 			for cyl, name := range ignOffsetCylNames {
 				ebus.Publish(name, float64(int16(binary.BigEndian.Uint16(data[cyl*2:])))/10)
 			}
+			return true
+		case "KnkDetAdap.KnkCntCyl", "MissfAdap.MissfCntCyl":
+			data := s.Bytes()
+			if len(data) < 8 {
+				return false
+			}
+			var total float64
+			for cyl, name := range T7CylinderChannelNames(s.Name) {
+				v := float64(binary.BigEndian.Uint16(data[cyl*2:]))
+				total += v
+				ebus.Publish(name, v)
+			}
+			ebus.Publish(s.Name, total)
 			return true
 		}
 		return adScanner(s.Name, s.Int())

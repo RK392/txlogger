@@ -106,6 +106,9 @@ func (s *Widget) Names() []string {
 			hasWBL = true
 		}
 		names = append(names, sym.Name)
+		if cylNames := datalogger.T7CylinderChannelNames(sym.Name); len(cylNames) > 0 {
+			names = append(names, cylNames...)
+		}
 	}
 	if !hasWBL {
 		names = append(names, datalogger.EXTERNALWBLSYM)
