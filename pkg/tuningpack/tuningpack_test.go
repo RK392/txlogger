@@ -1,0 +1,264 @@
+package tuningpack
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"math"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	symbol "github.com/roffe/ecusymbol"
+)
+
+// fakeFW is an in-memory symbol.FirmwareFile backed by raw flash bytes for
+// deterministic round-trip testing, including checksum recalculation on Save.
+type fakeFW struct {
+	*symbol.Collection
+	raw      []byte
+	checksum uint32
+}
+
+func newFakeT7FW() *fakeFW {
+	raw := make([]byte, 0x80000) // 512 KB T7 flash size
+	col := symbol.NewCollection()
+
+	addSym := func(name string, addr uint32, typ uint8, cf float64, vals []float64) {
+		sym := &symbol.Symbol{
+			Name:             name,
+			Address:          addr,
+			Type:             typ,
+			Correctionfactor: cf,
+		}
+		enc := sym.EncodeFloat64s(vals)
+		sym.Length = uint16(len(enc))
+		_ = sym.SetData(enc)
+		copy(raw[addr:], enc)
+		col.Add(sym)
+	}
+
+	// 2x2 BFuelCal.Map (uint16, cf=0.01) + axes
+	addSym("BFuelCal.AirXSP", 0x10000, symbol.KONST, 1.0, []float64{100, 500})
+	addSym("BFuelCal.RpmYSP", 0x10010, symbol.KONST, 1.0, []float64{1000, 4000})
+	addSym("BFuelCal.Map", 0x10020, symbol.KONST, 0.01, []float64{1.00, 1.05, 1.10, 1.15})
+
+	// Scalar InjCorrCal.InjectorConst (uint16, cf=1.0)
+	addSym("InjCorrCal.InjectorConst", 0x10040, symbol.KONST, 1.0, []float64{261})
+
+	// 1D InjCorrCal.BattCorrSP & BattCorrTab (3 elements)
+	addSym("InjCorrCal.BattCorrSP", 0x10050, symbol.KONST, 0.1, []float64{12.0, 13.0, 14.0})
+	addSym("InjCorrCal.BattCorrTab", 0x10060, symbol.KONST, 1.0, []float64{650, 570, 500})
+
+	// Non-core symbol to verify core vs all filtering
+	addSym("IdleCal.n_EngNomDrive", 0x10080, symbol.KONST, 1.0, []float64{850, 820})
+
+	fw := &fakeFW{Collection: col, raw: raw}
+	fw.updateChecksum()
+	return fw
+}
+
+func (f *fakeFW) Bytes() []byte { return f.raw }
+
+func (f *fakeFW) updateChecksum() {
+	var sum uint32
+	for i := 0; i < len(f.raw)-4; i += 4 {
+		sum += binary.BigEndian.Uint32(f.raw[i : i+4])
+	}
+	f.checksum = sum
+	binary.BigEndian.PutUint32(f.raw[len(f.raw)-4:], sum)
+}
+
+func (f *fakeFW) verifyChecksum(data []byte) bool {
+	var sum uint32
+	for i := 0; i < len(data)-4; i += 4 {
+		sum += binary.BigEndian.Uint32(data[i : i+4])
+	}
+	stored := binary.BigEndian.Uint32(data[len(data)-4:])
+	return sum == stored
+}
+
+func (f *fakeFW) Save(filename string) error {
+	for _, s := range f.Symbols() {
+		copy(f.raw[s.Address:], s.Bytes())
+	}
+	f.updateChecksum()
+	return os.WriteFile(filename, f.raw, 0o644)
+}
+
+func (f *fakeFW) VerifyChecksum() error { return nil }
+
+func TestExportSnapshotAndPatchRoundTrip(t *testing.T) {
+	fw := newFakeT7FW()
+	origBytes := append([]byte(nil), fw.Bytes()...)
+
+	// 1. Export Core Tuning Maps snapshot
+	snapCore, err := ExportBinSnapshot(symbol.ECU_T7, fw, "stock_t7.bin", origBytes, FilterCoreTuningMaps)
+	if err != nil {
+		t.Fatalf("ExportBinSnapshot(core): %v", err)
+	}
+	if snapCore.BinFilename != "stock_t7.bin" {
+		t.Errorf("BinFilename = %q, want stock_t7.bin", snapCore.BinFilename)
+	}
+	if snapCore.BinSHA256 != SHA256Hex(origBytes) {
+		t.Errorf("BinSHA256 mismatch")
+	}
+	// Core filter should include BFuelCal.* and InjCorrCal.*, excluding IdleCal.*
+	foundIdle := false
+	foundBFuel := false
+	for _, s := range snapCore.Symbols {
+		if s.Name == "IdleCal.n_EngNomDrive" {
+			foundIdle = true
+		}
+		if s.Name == "BFuelCal.Map" {
+			foundBFuel = true
+			if s.Type != "2D" || s.Rows != 2 || s.Cols != 2 {
+				t.Errorf("BFuelCal.Map metadata = (%s %dx%d), want (2D 2x2)", s.Type, s.Rows, s.Cols)
+			}
+			if s.TxloggerString == "" {
+				t.Error("BFuelCal.Map txlogger_string is empty")
+			}
+		}
+	}
+	if foundIdle {
+		t.Error("core filter should not include IdleCal.n_EngNomDrive")
+	}
+	if !foundBFuel {
+		t.Error("core filter missing BFuelCal.Map")
+	}
+
+	// Verify FilterAllCalibration includes IdleCal.*
+	snapAll, err := ExportBinSnapshot(symbol.ECU_T7, fw, "stock_t7.bin", origBytes, FilterAllCalibration)
+	if err != nil {
+		t.Fatalf("ExportBinSnapshot(all): %v", err)
+	}
+	if snapAll.SymbolCount <= snapCore.SymbolCount {
+		t.Errorf("all symbol count (%d) should exceed core count (%d)", snapAll.SymbolCount, snapCore.SymbolCount)
+	}
+
+	// Write & read snapshot JSON
+	tmpDir := t.TempDir()
+	snapPath := filepath.Join(tmpDir, "bin_snapshot.json")
+	if err := WriteBinSnapshot(snapPath, snapCore); err != nil {
+		t.Fatalf("WriteBinSnapshot: %v", err)
+	}
+
+	// 2. Generate a Patch JSON using both engineering values (2D array) and txlogger_string
+	bfuelNew := [][]float64{{1.02, 1.07}, {1.12, 1.18}}
+	bfuelRaw, _ := json.Marshal(bfuelNew)
+	icRaw, _ := json.Marshal(315.0)
+	battStr := SerializeTxloggerString([]float64{680, 600, 530}, 3, 1)
+
+	patch := &TuningPatch{
+		TargetBinSHA256: snapCore.BinSHA256,
+		Description:     "E0 fuel & injector calibration update",
+		Changes: []PatchChange{
+			{Symbol: "BFuelCal.Map", Reason: "Trim open-loop cells", Values: bfuelRaw},
+			{Symbol: "InjCorrCal.InjectorConst", Reason: "Step A IC regression", Values: icRaw},
+			{Symbol: "InjCorrCal.BattCorrTab", Reason: "Step B dead-time shift", TxloggerString: battStr},
+		},
+	}
+	patchPath := filepath.Join(tmpDir, "patch_1.json")
+	patchBytes, _ := json.MarshalIndent(patch, "", "  ")
+	if err := os.WriteFile(patchPath, patchBytes, 0o644); err != nil {
+		t.Fatalf("write patch: %v", err)
+	}
+
+	// 3. Read, Validate, and Apply Patch to a new .bin copy
+	readPatch, err := ReadTuningPatch(patchPath)
+	if err != nil {
+		t.Fatalf("ReadTuningPatch: %v", err)
+	}
+	val := ValidatePatch(symbol.ECU_T7, fw, origBytes, readPatch)
+	if val.SHA256Mismatch {
+		t.Error("unexpected SHA256Mismatch")
+	}
+	if len(val.Errors) > 0 {
+		t.Fatalf("unexpected validation errors: %v", val.Errors)
+	}
+	if len(val.Changes) != 3 {
+		t.Fatalf("got %d validated changes, want 3", len(val.Changes))
+	}
+
+	outBin := DefaultPatchedFilename(filepath.Join(tmpDir, "stock_t7.bin"), time.Date(2026, 12, 20, 3, 0, 0, 0, time.UTC))
+	if !strings.HasSuffix(outBin, "stock_t7_patched_20261220_030000.bin") {
+		t.Errorf("DefaultPatchedFilename = %q", outBin)
+	}
+
+	applied, err := ApplyValidatedChanges(fw, val.Changes, outBin)
+	if err != nil {
+		t.Fatalf("ApplyValidatedChanges: %v", err)
+	}
+	if applied != 3 {
+		t.Fatalf("applied = %d, want 3", applied)
+	}
+
+	patchedBytes, err := os.ReadFile(outBin)
+	if err != nil {
+		t.Fatalf("read patched bin: %v", err)
+	}
+	if !fw.verifyChecksum(patchedBytes) {
+		t.Error("patched binary checksum invalid")
+	}
+	// Verify exact encoded bytes for BFuelCal.Map at 0x10020 (102, 107, 112, 118)
+	for i, wantRaw := range []uint16{102, 107, 112, 118} {
+		gotRaw := binary.BigEndian.Uint16(patchedBytes[0x10020+i*2:])
+		if gotRaw != wantRaw {
+			t.Errorf("BFuelCal.Map[%d] raw = %d, want %d", i, gotRaw, wantRaw)
+		}
+	}
+	// Verify InjectorConst at 0x10040 == 315
+	if gotIC := binary.BigEndian.Uint16(patchedBytes[0x10040:]); gotIC != 315 {
+		t.Errorf("InjectorConst raw = %d, want 315", gotIC)
+	}
+	// Verify BattCorrTab at 0x10060 == {680, 600, 530}
+	for i, wantDT := range []uint16{680, 600, 530} {
+		if gotDT := binary.BigEndian.Uint16(patchedBytes[0x10060+i*2:]); gotDT != wantDT {
+			t.Errorf("BattCorrTab[%d] raw = %d, want %d", i, gotDT, wantDT)
+		}
+	}
+}
+
+func TestValidatePatchRejectsDimensionMismatchAndOutOfBounds(t *testing.T) {
+	fw := newFakeT7FW()
+
+	badDims, _ := json.Marshal([]float64{1.0, 1.1, 1.2}) // BFuelCal.Map needs 4 values
+	outOfBounds, _ := json.Marshal(99999.0)            // uint16 max is 65535
+
+	patch := &TuningPatch{
+		TargetBinSHA256: "0000000000000000000000000000000000000000000000000000000000000000",
+		Description:     "Invalid patch test",
+		Changes: []PatchChange{
+			{Symbol: "BFuelCal.Map", Reason: "Wrong length", Values: badDims},
+			{Symbol: "InjCorrCal.InjectorConst", Reason: "Overflow uint16", Values: outOfBounds},
+			{Symbol: "DoesNotExist.Map", Reason: "Missing symbol", Values: badDims},
+		},
+	}
+
+	val := ValidatePatch(symbol.ECU_T7, fw, fw.Bytes(), patch)
+	if !val.SHA256Mismatch {
+		t.Error("expected SHA256Mismatch to be true")
+	}
+	if len(val.Changes) != 0 {
+		t.Errorf("expected 0 valid changes, got %d", len(val.Changes))
+	}
+	if len(val.Errors) != 3 {
+		t.Errorf("expected 3 validation errors, got %d: %v", len(val.Errors), val.Errors)
+	}
+}
+
+// TestTxloggerStringRoundTrip verifies 2D SerializeTxloggerString / ParseTxloggerString.
+func TestTxloggerStringRoundTrip(t *testing.T) {
+	orig := []float64{1.01, 1.02, 1.03, 1.04, 1.05, 1.06} // 3 cols x 2 rows
+	s := SerializeTxloggerString(orig, 3, 2)
+	got, err := ParseTxloggerString(s, 3, 2)
+	if err != nil {
+		t.Fatalf("ParseTxloggerString: %v", err)
+	}
+	for i := range orig {
+		if math.Abs(got[i]-orig[i]) > 1e-9 {
+			t.Errorf("idx %d: got %v, want %v", i, got[i], orig[i])
+		}
+	}
+}

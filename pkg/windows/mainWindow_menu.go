@@ -1378,6 +1378,42 @@ func (u *mainWindowFuelUpdater) Log(msg string) {
 	u.mw.Log(msg)
 }
 
+func (u *mainWindowFuelUpdater) GetSymbolFloat64s(symbolName string) ([]float64, error) {
+	if u.mw.fw == nil {
+		return nil, fmt.Errorf("no binary loaded")
+	}
+	sym := u.mw.fw.GetByName(symbolName)
+	if sym == nil {
+		return nil, fmt.Errorf("symbol %s not found", symbolName)
+	}
+	return sym.Float64s(), nil
+}
+
+func (u *mainWindowFuelUpdater) UpdateSymbolFloat64s(symbolName string, data []float64) error {
+	if u.mw.fw == nil {
+		return fmt.Errorf("no binary loaded")
+	}
+	sym := u.mw.fw.GetByName(symbolName)
+	if sym == nil {
+		return fmt.Errorf("symbol %s not found", symbolName)
+	}
+	if err := sym.SetData(sym.EncodeFloat64s(data)); err != nil {
+		return err
+	}
+	if u.mw.filename != "" {
+		if bak := u.mw.filename + ".bak"; !fileExists(bak) {
+			if orig, err := os.ReadFile(u.mw.filename); err == nil {
+				_ = os.WriteFile(bak, orig, 0o644)
+			}
+		}
+		if err := u.mw.fw.Save(u.mw.filename); err != nil {
+			return err
+		}
+	}
+	u.mw.Log("Updated and saved " + symbolName)
+	return nil
+}
+
 // openMatrixBuilder opens (or raises) the matrix builder window. The builder
 // loads its own log files, so it is independent of any open log player.
 func (mw *MainWindow) openMatrixBuilder() {

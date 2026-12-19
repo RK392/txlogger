@@ -28,6 +28,7 @@ type Config struct {
 	LoadECUFunc  func()
 	SaveECUFunc  func([]float64)
 	OnUpdateCell func(idx int, value []float64)
+	OnSelectCell func(idx int)
 	OnMouseDown  func()
 
 	MeshView     bool

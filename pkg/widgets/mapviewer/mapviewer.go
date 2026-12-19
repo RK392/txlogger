@@ -669,6 +669,9 @@ func (mv *MapViewer) drawSelectionVisual() {
 	for _, cell := range mv.selectedCells {
 		mv.highlightCell(cell, true)
 	}
+	if mv.cfg.OnSelectCell != nil && len(mv.selectedCells) > 0 {
+		mv.cfg.OnSelectCell(mv.selectedCells[len(mv.selectedCells)-1])
+	}
 }
 
 func (mv *MapViewer) highlightCell(cell int, on bool) {

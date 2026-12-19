@@ -138,16 +138,20 @@ func GetClosedLoopMask(xData, yData, limitRpm, limitMaxLoad []float64) []bool {
 
 // FuelAdjustmentConfig holds all inputs needed to calculate the updated fuel map.
 type FuelAdjustmentConfig struct {
-	ZSeries      string    // "Lambda.LambdaInt" or "Lambda.External"
-	TargetSymbol string    // "BFuelCal.Map" or "BFuelCal.StartMap" (optional, defaults by EthanolPct)
-	LearnedZ     []float64 // MatrixBuilder learned values (same length as CurrentFuel)
-	Counts       []int     // MatrixBuilder sample counts per cell
-	CurrentFuel  []float64 // Base fuel map values (BFuelCal.Map or BFuelCal.StartMap)
-	OtherFuel    []float64 // Complementary fuel map (StartMap when tuning Map, or Map when tuning StartMap)
-	EthanolPct   float64   // Flex fuel ethanol percentage (0..85)
-	TargetLambda []float64 // Target lambda values (per cell)
-	ClosedLoop   []bool    // true = closed loop, false = open loop
-	Smoothing    float64   // 0.0 .. 1.0 (e.g. 0.5 for 50%)
+	ZSeries               string    // "Lambda.LambdaInt" or "Lambda.External"
+	TargetSymbol          string    // "BFuelCal.Map" or "BFuelCal.StartMap" (optional, defaults by EthanolPct)
+	LearnedZ              []float64 // MatrixBuilder learned values (same length as CurrentFuel)
+	Counts                []int     // MatrixBuilder sample counts per cell
+	MinSamples            int       // Minimum valid samples required per cell (default 1 when <= 0)
+	CurrentFuel           []float64 // Base fuel map values (BFuelCal.Map or BFuelCal.StartMap)
+	OtherFuel             []float64 // Complementary fuel map (StartMap when tuning Map, or Map when tuning StartMap)
+	EthanolPct            float64   // Flex fuel ethanol percentage (0..85)
+	TargetLambda          []float64 // Target lambda values (per cell)
+	ClosedLoop            []bool    // true = closed loop, false = open loop
+	Smoothing             float64   // 0.0 .. 1.0 (e.g. 0.5 for 50%)
+	ProtectHighRPMThermal bool      // skip OL cells at 360-600 mg/c > 4300 RPM when target lambda is 1.000
+	XData                 []float64 // Airmass axis breakpoints (mg/c)
+	YData                 []float64 // RPM axis breakpoints
 }
 
 // FuelAdjustmentResult contains the computed new fuel map and adjustment statistics.
@@ -188,12 +192,17 @@ func CalculateFuelAdjustment(cfg FuelAdjustmentConfig) FuelAdjustmentResult {
 	isLambdaInt := IsClosedLoopSeries(cfg.ZSeries)
 	isExternal := IsOpenLoopSeries(cfg.ZSeries)
 
+	minSamples := cfg.MinSamples
+	if minSamples <= 0 {
+		minSamples = 1
+	}
+
 	var totalDelta float64
 	first := true
 
 	for i := 0; i < n; i++ {
-		// Only cells with at least 1 hit in the log can be updated
-		if i >= len(cfg.Counts) || cfg.Counts[i] == 0 {
+		// Only cells meeting the minimum valid sample threshold can be updated
+		if i >= len(cfg.Counts) || cfg.Counts[i] < minSamples {
 			res.SkippedCells++
 			continue
 		}
@@ -213,6 +222,26 @@ func CalculateFuelAdjustment(cfg FuelAdjustmentConfig) FuelAdjustmentResult {
 		if isExternal && isClosed {
 			res.SkippedCells++
 			continue
+		}
+
+		// Optional safety guardrail: protect stock high-RPM open-loop thermal enrichment
+		// (360-600 mg/c above 4300 RPM) when target lambda is 1.000.
+		if cfg.ProtectHighRPMThermal && !isClosed && len(cfg.XData) > 0 && len(cfg.YData) > 0 {
+			cols := len(cfg.XData)
+			c := i % cols
+			r := i / cols
+			if c < len(cfg.XData) && r < len(cfg.YData) {
+				air := cfg.XData[c]
+				rpm := cfg.YData[r]
+				tgtLam := 1.00
+				if i < len(cfg.TargetLambda) && cfg.TargetLambda[i] > 0 {
+					tgtLam = cfg.TargetLambda[i]
+				}
+				if air >= 360 && air <= 600 && rpm > 4300 && math.Abs(tgtLam-1.0) < 0.005 {
+					res.SkippedCells++
+					continue
+				}
+			}
 		}
 
 		curFuel := cfg.CurrentFuel[i]
@@ -378,31 +407,40 @@ type FuelAdjusterWidget struct {
 	newFuel      []float64
 	difference   []float64
 	result       FuelAdjustmentResult
+	settings     TuningSettings
+	preprocessed PreprocessedFuelGrid
 
 	// UI controls
-	modeSelect      *widget.Select
-	targetMapSelect *widget.Select
-	targetMapLbl    *widget.Label
-	ethSlider       *widget.Slider
-	ethLabel        *widget.Label
-	smoothSlider    *widget.Slider
-	smoothLabel     *widget.Label
-	ruleBadge       *widget.Label
-	warningBadge    *widget.Label
-	statsLabel      *widget.Label
-	statusLabel     *widget.Label
-	applyBtn        *widget.Button
+	modeSelect         *widget.Select
+	targetMapSelect    *widget.Select
+	targetMapLbl       *widget.Label
+	ethSlider          *widget.Slider
+	ethLabel           *widget.Label
+	smoothSlider       *widget.Slider
+	smoothLabel        *widget.Label
+	ruleBadge          *widget.Label
+	warningBadge       *widget.Label
+	statsLabel         *widget.Label
+	rejectSummaryLabel *widget.Label
+	cellInfoLabel      *widget.Label
+	statusLabel        *widget.Label
+	applyBtn           *widget.Button
 
-	targetViewer  *mapviewer.MapViewer
-	previewViewer *mapviewer.MapViewer
-	diffViewer    *mapviewer.MapViewer
-	tabContainer  *container.AppTabs
+	targetViewer     *mapviewer.MapViewer
+	previewViewer    *mapviewer.MapViewer
+	diffViewer       *mapviewer.MapViewer
+	injectorAnalyzer *InjectorAnalyzerWidget
+	tabContainer     *container.AppTabs
 
 	content fyne.CanvasObject
 }
 
 // NewFuelAdjusterWidget creates a new fuel adjuster interface.
 func NewFuelAdjusterWidget(mb *MatrixBuilder, updater FuelUpdater) *FuelAdjusterWidget {
+	settings := LoadTuningSettings()
+	if mb != nil {
+		settings = mb.TuningSettings()
+	}
 	fa := &FuelAdjusterWidget{
 		mb:            mb,
 		updater:       updater,
@@ -412,6 +450,7 @@ func NewFuelAdjusterWidget(mb *MatrixBuilder, updater FuelUpdater) *FuelAdjuster
 		targetMapMode: "Auto",
 		targetAFR:     GetDefaultTargetAFR(0),
 		targetLambda:  GetDefaultTargetLambda(),
+		settings:      settings,
 	}
 	fa.ExtendBaseWidget(fa)
 	fa.buildUI()
@@ -508,6 +547,9 @@ func (fa *FuelAdjusterWidget) buildUI() {
 	fa.warningBadge.TextStyle = fyne.TextStyle{Bold: true}
 
 	fa.statsLabel = widget.NewLabel("")
+	fa.rejectSummaryLabel = widget.NewLabel("")
+	fa.rejectSummaryLabel.TextStyle = fyne.TextStyle{Monospace: true}
+	fa.cellInfoLabel = widget.NewLabel("Click a cell to inspect Valid n / Total n and Raw vs. Lag-Aligned Lambda")
 	fa.statusLabel = widget.NewLabel("")
 
 	resetAFRBtn := widget.NewButtonWithIcon("Reset Target", theme.ViewRefreshIcon(), func() {
@@ -516,6 +558,25 @@ func (fa *FuelAdjusterWidget) buildUI() {
 		fa.updateTargetViewerDisplay()
 		fa.recalculate()
 		fa.statusLabel.SetText("Reset Target table to defaults")
+	})
+
+	settingsBtn := widget.NewButtonWithIcon("Settings", theme.SettingsIcon(), func() {
+		ShowTuningSettingsDialog(nil, fa.settings, func(updated TuningSettings) {
+			fa.settings = updated
+			if fa.mb != nil {
+				fa.mb.SetTuningSettings(updated)
+			}
+			fa.recalculate()
+			if fa.injectorAnalyzer != nil {
+				fa.injectorAnalyzer.Recalculate()
+			}
+			fa.statusLabel.SetText("Updated tuning settings and recalculated")
+		}, func() (float64, float64, int, error) {
+			if fa.mb == nil {
+				return 0, 0, 0, fmt.Errorf("no matrix builder available")
+			}
+			return AutoCalibrateWidebandLag(fa.mb.LogFiles(), fa.settings)
+		})
 	})
 
 	topControls := container.NewVBox(
@@ -535,11 +596,14 @@ func (fa *FuelAdjusterWidget) buildUI() {
 		),
 		container.NewHBox(
 			resetAFRBtn,
+			settingsBtn,
 			layout.NewSpacer(),
 			fa.warningBadge,
 			layout.NewSpacer(),
 			fa.statsLabel,
 		),
+		fa.rejectSummaryLabel,
+		fa.cellInfoLabel,
 		widget.NewSeparator(),
 	)
 
@@ -595,6 +659,7 @@ func (fa *FuelAdjusterWidget) buildUI() {
 		ZLabel:         "Fuel Factor",
 		Editable:       false,
 		ColorblindMode: colors.ModeNormal,
+		OnSelectCell:   fa.onSelectCell,
 	}
 	pMv, _ := mapviewer.New(pCfg)
 	fa.previewViewer = pMv
@@ -614,15 +679,25 @@ func (fa *FuelAdjusterWidget) buildUI() {
 		ZLabel:         "Δ Fuel Factor",
 		Editable:       false,
 		ColorblindMode: colors.ModeNormal,
+		OnSelectCell:   fa.onSelectCell,
 	}
 	dMv, _ := mapviewer.New(dCfg)
 	fa.diffViewer = dMv
+
+	// Tab 4: Analyze Injectors (InjectorConst & BattCorrTab)
+	fa.injectorAnalyzer = NewInjectorAnalyzerWidget(
+		fa.mb,
+		fa.updater,
+		func() float64 { return fa.ethanolPct },
+		func() TuningSettings { return fa.settings },
+	)
 
 	fuelSymbol, _ := fa.targetMapNames()
 	fa.tabContainer = container.NewAppTabs(
 		container.NewTabItemWithIcon("Target Map (Editable)", theme.DocumentIcon(), fa.targetViewer),
 		container.NewTabItemWithIcon("Preview "+fuelSymbol, theme.GridIcon(), fa.previewViewer),
 		container.NewTabItemWithIcon("Δ Difference (New - Current)", theme.ViewRefreshIcon(), fa.diffViewer),
+		container.NewTabItemWithIcon("Analyze Injectors (IC & BattCorrTab)", theme.InfoIcon(), fa.injectorAnalyzer),
 	)
 
 	// Bottom action buttons
@@ -703,6 +778,56 @@ func (fa *FuelAdjusterWidget) getBaseFuelMap(fuelSymbol string) (xData, yData, z
 	return DefaultAirXSP, DefaultRpmYSP, fallbackZ
 }
 
+func (fa *FuelAdjusterWidget) loadInjectorModel(xData, yData, baseZ []float64) *InjectorModel {
+	acc, ok := fa.updater.(SymbolAccessor)
+	if !ok || acc == nil {
+		return nil
+	}
+	icVals, err := acc.GetSymbolFloat64s("InjCorrCal.InjectorConst")
+	if err != nil || len(icVals) == 0 || icVals[0] <= 0 {
+		return nil
+	}
+	sp, err := acc.GetSymbolFloat64s("InjCorrCal.BattCorrSP")
+	if err != nil || len(sp) == 0 {
+		return nil
+	}
+	tab, err := acc.GetSymbolFloat64s("InjCorrCal.BattCorrTab")
+	if err != nil || len(tab) != len(sp) {
+		return nil
+	}
+	return &InjectorModel{
+		InjectorConst: icVals[0],
+		BattCorrSP:    sp,
+		BattCorrTab:   tab,
+		AirXSP:        xData,
+		RpmYSP:        yData,
+		BFuelMap:      baseZ,
+		EthanolPct:    fa.ethanolPct,
+	}
+}
+
+func (fa *FuelAdjusterWidget) onSelectCell(idx int) {
+	if fa.cellInfoLabel == nil {
+		return
+	}
+	p := fa.preprocessed
+	if idx < 0 || idx >= len(p.ValidCounts) {
+		return
+	}
+	rawStr := "-"
+	if idx < len(p.RawLambda) && p.RawLambda[idx] > 0 {
+		rawStr = fmt.Sprintf("%.3f", p.RawLambda[idx])
+	}
+	alStr := "-"
+	if idx < len(p.AlignedLambda) && p.AlignedLambda[idx] > 0 {
+		alStr = fmt.Sprintf("%.3f", p.AlignedLambda[idx])
+	}
+	fa.cellInfoLabel.SetText(fmt.Sprintf(
+		"Cell #%d | Valid n / Total n: %d / %d (n_min=%d) | Lambda Raw: %s vs Lag-Aligned: %s",
+		idx, p.ValidCounts[idx], p.TotalCounts[idx], fa.settings.MinValidSamples, rawStr, alStr,
+	))
+}
+
 func (fa *FuelAdjusterWidget) recalculate() {
 	zSeries := fa.mb.zSeries
 	if zSeries == "" {
@@ -737,6 +862,54 @@ func (fa *FuelAdjusterWidget) recalculate() {
 
 	learnedZ := fa.mb.zData
 	counts := fa.mb.counts
+	minSamples := 1
+
+	if files := fa.mb.LogFiles(); len(files) > 0 {
+		inj := fa.loadInjectorModel(xData, yData, baseZ)
+		prep := PreprocessAndBinFuelData(
+			files,
+			zSeries,
+			xData,
+			yData,
+			mask,
+			fa.mb.xTolerance,
+			fa.mb.yTolerance,
+			fa.settings,
+			inj,
+		)
+		fa.preprocessed = prep
+		learnedZ = prep.Values
+		counts = prep.ValidCounts
+		minSamples = fa.settings.MinValidSamples
+
+		rej := prep.Rejections
+		var rawSum, alSum float64
+		var rawCnt, alCnt int
+		for i := range prep.RawLambda {
+			if prep.RawLambda[i] > 0 {
+				rawSum += prep.RawLambda[i]
+				rawCnt++
+			}
+			if prep.AlignedLambda[i] > 0 {
+				alSum += prep.AlignedLambda[i]
+				alCnt++
+			}
+		}
+		lamNote := "Raw vs Aligned: n/a"
+		if rawCnt > 0 && alCnt > 0 {
+			lamNote = fmt.Sprintf("Avg Cell Lambda Raw: %.3f vs Aligned: %.3f", rawSum/float64(rawCnt), alSum/float64(alCnt))
+		}
+		fa.rejectSummaryLabel.SetText(fmt.Sprintf(
+			"Valid n / Total n: %d / %d | Rejected -> Trans: %d, FCut: %d, Knock: %d, Temp: %d, BasePW: %d | %s (%s)",
+			rej.ValidRows, rej.TotalRows, rej.TransRejected, rej.FCutRejected, rej.KnockRejected, rej.TempRejected, rej.BasePWRejected,
+			lamNote, fa.settings.AggregationMethod,
+		))
+		if len(prep.MissingColumns) > 0 {
+			fa.statusLabel.SetText("Optional columns absent (skipped): " + strings.Join(prep.MissingColumns, ", "))
+		}
+	} else {
+		fa.rejectSummaryLabel.SetText("No chronological log files loaded (using raw MatrixBuilder grid)")
+	}
 
 	// If matrix dimensions differ, create zero counts
 	if len(learnedZ) != len(baseZ) {
@@ -753,16 +926,20 @@ func (fa *FuelAdjusterWidget) recalculate() {
 	}
 
 	cfg := FuelAdjustmentConfig{
-		ZSeries:      zSeries,
-		TargetSymbol: fuelSymbol,
-		LearnedZ:     learnedZ,
-		Counts:       counts,
-		CurrentFuel:  baseZ,
-		OtherFuel:    otherZ,
-		EthanolPct:   fa.ethanolPct,
-		TargetLambda: fa.targetLambda,
-		ClosedLoop:   mask,
-		Smoothing:    fa.smoothing,
+		ZSeries:               zSeries,
+		TargetSymbol:          fuelSymbol,
+		LearnedZ:              learnedZ,
+		Counts:                counts,
+		MinSamples:            minSamples,
+		CurrentFuel:           baseZ,
+		OtherFuel:             otherZ,
+		EthanolPct:            fa.ethanolPct,
+		TargetLambda:          fa.targetLambda,
+		ClosedLoop:            mask,
+		Smoothing:             fa.smoothing,
+		ProtectHighRPMThermal: fa.settings.ProtectHighRPMThermal,
+		XData:                 xData,
+		YData:                 yData,
 	}
 
 	res := CalculateFuelAdjustment(cfg)
@@ -783,6 +960,9 @@ func (fa *FuelAdjusterWidget) recalculate() {
 		fa.diffViewer.SetRegionBorder(mask)
 		_ = fa.diffViewer.SetZData(res.Difference)
 		fa.diffViewer.Refresh()
+	}
+	if fa.injectorAnalyzer != nil {
+		fa.injectorAnalyzer.Recalculate()
 	}
 
 	if len(fa.tabContainer.Items) > 1 {

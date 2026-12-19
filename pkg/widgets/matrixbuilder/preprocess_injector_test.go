@@ -1,0 +1,351 @@
+package matrixbuilder
+
+import (
+	"math"
+	"path/filepath"
+	"testing"
+)
+
+// TestWidebandLagAlignmentStepChange verifies flow-based wideband lag
+// interpolation on a synthetic step-change log and verifies tail rows where
+// t_sec + tau > t_max are dropped.
+func TestWidebandLagAlignmentStepChange(t *testing.T) {
+	cfg := DefaultTuningSettings()
+	cfg.EnableWidebandLagShift = true
+	cfg.TauSensorSec = 0.14
+	cfg.KExhaustGrams = 3.0
+	cfg.MaxLagClampSec = 1.2
+
+	// Constant flow: MAF = 600 mg/c, RPM = 3000 -> m_dot_air = 60 g/s
+	// Expected tau = 0.14 + 3.0 / 60.0 = 0.19 s
+	wantTau := 0.14 + 3.0/60.0
+	gotTau := ComputeWidebandLag(600, 3000, cfg)
+	if math.Abs(gotTau-wantTau) > 1e-9 {
+		t.Fatalf("ComputeWidebandLag = %v, want %v", gotTau, wantTau)
+	}
+
+	// 100 Hz synthetic log from t=0.00 to t=2.00 s (201 rows)
+	// True fuel step occurs at t=1.00 s (lambda drops from 1.00 to 0.80).
+	// Wideband sensor sees the step delayed by wantTau = 0.19 s (at t=1.19 s).
+	const n = 201
+	times := make([]float64, n)
+	maf := make([]float64, n)
+	rpm := make([]float64, n)
+	lam := make([]float64, n)
+	for i := 0; i < n; i++ {
+		ts := float64(i) * 0.01
+		times[i] = ts
+		maf[i] = 600
+		rpm[i] = 3000
+		if ts < 1.00+wantTau {
+			lam[i] = 1.00
+		} else {
+			lam[i] = 0.80
+		}
+	}
+
+	aligned, valid := AlignWidebandSeries(times, maf, rpm, lam, cfg)
+
+	// Before step (t = 0.90 s): aligned should be 1.00
+	if !valid[90] || math.Abs(aligned[90]-1.00) > 1e-6 {
+		t.Errorf("t=0.90s: aligned=%v valid=%v, want 1.00", aligned[90], valid[90])
+	}
+	// Right at event time (t = 1.00 s): t + tau = 1.19 s -> aligned should be 0.80
+	if !valid[100] || math.Abs(aligned[100]-0.80) > 1e-6 {
+		t.Errorf("t=1.00s: aligned=%v valid=%v, want 0.80", aligned[100], valid[100])
+	}
+	// Tail rows where t + 0.19 > 2.00 (i.e. t >= 1.82 s, index >= 182) must be dropped
+	if valid[182] || !math.IsNaN(aligned[182]) {
+		t.Errorf("tail row t=1.82s should be dropped: aligned=%v valid=%v", aligned[182], valid[182])
+	}
+}
+
+// TestAutoCalibrateWidebandLag verifies recovering tau_sensor and k_exhaust
+// from synthetic FCut onset transitions at multiple flow rates.
+func TestAutoCalibrateWidebandLag(t *testing.T) {
+	trueTau := 0.14
+	trueK := 3.0
+
+	makeFCutLog := func(mafVal, rpmVal float64) LogFileData {
+		mDot := ComputeFlowRateGramsPerSec(mafVal, rpmVal)
+		delay := trueTau + trueK/mDot
+		const n = 200
+		times := make([]float64, n)
+		maf := make([]float64, n)
+		rpm := make([]float64, n)
+		fcut := make([]float64, n)
+		lam := make([]float64, n)
+		for i := 0; i < n; i++ {
+			ts := float64(i) * 0.01
+			times[i] = ts
+			maf[i] = mafVal
+			rpm[i] = rpmVal
+			if ts >= 0.50 {
+				fcut[i] = 1
+			}
+			if ts >= 0.50+delay {
+				lam[i] = 1.35
+			} else {
+				lam[i] = 1.00
+			}
+		}
+		return LogFileData{
+			Name:  "fcut.csv",
+			Times: times,
+			Series: map[string][]float64{
+				"MAF.m_AirInlet":    maf,
+				"ActualIn.n_Engine": rpm,
+				"FCut.CutStatus":    fcut,
+				"Lambda.External":   lam,
+			},
+			N: n,
+		}
+	}
+
+	files := []LogFileData{
+		makeFCutLog(200, 1500), // 10 g/s -> delay 0.44 s
+		makeFCutLog(400, 3000), // 40 g/s -> delay 0.215 s
+		makeFCutLog(600, 4000), // 80 g/s -> delay 0.1775 s
+	}
+	tau, k, pairs, err := AutoCalibrateWidebandLag(files, DefaultTuningSettings())
+	if err != nil {
+		t.Fatalf("AutoCalibrateWidebandLag error: %v", err)
+	}
+	if pairs != 3 {
+		t.Fatalf("pairs = %d, want 3", pairs)
+	}
+	if math.Abs(tau-trueTau) > 0.02 {
+		t.Errorf("tau_sensor = %.4f, want %.4f", tau, trueTau)
+	}
+	if math.Abs(k-trueK) > 0.2 {
+		t.Errorf("k_exhaust = %.4f, want %.4f", k, trueK)
+	}
+}
+
+// TestFCutAndKnockLockoutWindows verifies FCut recovery lockout (1.2 s) and
+// knock-counter lockout (2.0 s) during preprocessing.
+func TestFCutAndKnockLockoutWindows(t *testing.T) {
+	cfg := DefaultTuningSettings()
+	cfg.EnableWidebandLagShift = false
+	cfg.FCutRecoveryLockoutSec = 1.2
+	cfg.KnockCounterLockoutSec = 2.0
+	cfg.MinValidSamples = 1
+
+	// 10 Hz log from t=0.0 to t=9.9 s (100 rows), all in one open-loop cell (800 mg/c, 3000 RPM)
+	// - t = 1.0..1.5 s: FCut active -> rows at t=1.0..2.7 s (1.5 + 1.2) rejected
+	// - t = 5.0 s: KnkCntCyl.Cyl2 increments from 0 to 1 -> rows at t=5.0..7.0 s rejected
+	const n = 100
+	times := make([]float64, n)
+	maf := make([]float64, n)
+	rpm := make([]float64, n)
+	lam := make([]float64, n)
+	fcut := make([]float64, n)
+	tEng := make([]float64, n)
+	tAir := make([]float64, n)
+	knk2 := make([]float64, n)
+
+	for i := 0; i < n; i++ {
+		ts := float64(i) * 0.1
+		times[i] = ts
+		maf[i] = 800
+		rpm[i] = 3000
+		lam[i] = 0.85
+		tEng[i] = 90
+		tAir[i] = 30
+		if i >= 10 && i <= 15 { // 1.0..1.5 s
+			fcut[i] = 3
+		}
+		if i >= 50 { // 5.0 s onward
+			knk2[i] = 1
+		}
+	}
+
+	files := []LogFileData{{
+		Name:  "lockout.csv",
+		Times: times,
+		Series: map[string][]float64{
+			"MAF.m_AirInlet":            maf,
+			"ActualIn.n_Engine":         rpm,
+			"Lambda.External":           lam,
+			"FCut.CutStatus":            fcut,
+			"ActualIn.T_Engine":         tEng,
+			"ActualIn.T_AirInlet":       tAir,
+			"KnkDetAdap.KnkCntCyl.Cyl2": knk2,
+		},
+		N: n,
+	}}
+
+	xAxis := []float64{800}
+	yAxis := []float64{3000}
+	closedLoop := []bool{false} // open loop
+
+	grid := PreprocessAndBinFuelData(files, "Lambda.External", xAxis, yAxis, closedLoop, 100, 100, cfg, nil)
+
+	// FCut: indices 10..15 (6 rows) + recovery 1.6..2.7 (12 rows, indices 16..27) = 18 rows
+	if grid.Rejections.FCutRejected < 17 || grid.Rejections.FCutRejected > 19 {
+		t.Errorf("FCutRejected = %d, want ~18", grid.Rejections.FCutRejected)
+	}
+	// Knock counter lockout: t=5.0..7.0 s (indices 50..70) = 21 rows
+	if grid.Rejections.KnockRejected < 20 || grid.Rejections.KnockRejected > 21 {
+		t.Errorf("KnockRejected = %d, want ~21", grid.Rejections.KnockRejected)
+	}
+	wantValid := n - grid.Rejections.FCutRejected - grid.Rejections.KnockRejected
+	if grid.ValidCounts[0] != wantValid {
+		t.Errorf("ValidCounts[0] = %d, want %d", grid.ValidCounts[0], wantValid)
+	}
+}
+
+// TestHighRPMThermalProtectionAndSettingsPersistence verifies the optional
+// high-RPM open-loop thermal enrichment guardrail and JSON settings round-trip.
+func TestHighRPMThermalProtectionAndSettingsPersistence(t *testing.T) {
+	// Cell at 480 mg/c, 5060 RPM, open-loop, target lambda 1.000
+	cfg := FuelAdjustmentConfig{
+		ZSeries:               "Lambda.External",
+		LearnedZ:              []float64{0.88},
+		Counts:                []int{25},
+		MinSamples:            15,
+		CurrentFuel:           []float64{1.15},
+		TargetLambda:          []float64{1.000},
+		ClosedLoop:            []bool{false},
+		Smoothing:             1.0,
+		ProtectHighRPMThermal: true,
+		XData:                 []float64{480},
+		YData:                 []float64{5060},
+	}
+	resProtected := CalculateFuelAdjustment(cfg)
+	if resProtected.UpdatedCells != 0 || resProtected.NewFuel[0] != 1.15 {
+		t.Errorf("expected high-RPM thermal cell to be protected, got updated=%d newFuel=%v", resProtected.UpdatedCells, resProtected.NewFuel[0])
+	}
+
+	cfg.ProtectHighRPMThermal = false
+	resUnprotected := CalculateFuelAdjustment(cfg)
+	if resUnprotected.UpdatedCells != 1 || resUnprotected.NewFuel[0] >= 1.15 {
+		t.Errorf("expected unprotected cell to update, got updated=%d newFuel=%v", resUnprotected.UpdatedCells, resUnprotected.NewFuel[0])
+	}
+
+	// JSON persistence round-trip
+	tmpPath := filepath.Join(t.TempDir(), "tuning_settings.json")
+	s := DefaultTuningSettings()
+	s.MinValidSamples = 22
+	s.TauSensorSec = 0.18
+	s.ProtectHighRPMThermal = false
+	if err := SaveTuningSettingsTo(tmpPath, s); err != nil {
+		t.Fatalf("SaveTuningSettingsTo: %v", err)
+	}
+	loaded := LoadTuningSettingsFrom(tmpPath)
+	if loaded.MinValidSamples != 22 || math.Abs(loaded.TauSensorSec-0.18) > 1e-9 || loaded.ProtectHighRPMThermal {
+		t.Errorf("loaded settings mismatch: %+v", loaded)
+	}
+}
+
+// TestAnalyzeInjectorsRecoversExactICAndDT verifies Step A bin-balanced linear
+// regression recovers known InjectorConst and DT(V_ref) from synthetic
+// t_InjActual data.
+func TestAnalyzeInjectorsRecoversExactICAndDT(t *testing.T) {
+	const (
+		trueIC = 315.0 // g/min
+		vRef   = 13.6  // V
+	)
+	// True dead-time table: 620 us at 13.6 V, linear slope -80 us/V
+	trueDT := func(v float64) float64 {
+		return 620.0 - 80.0*(v-vRef)
+	}
+
+	// Loaded bin has an intentionally wrong IC (261 g/min) and DT offset (-100 us)
+	sp := []float64{10.0, 11.0, 12.0, 13.0, 14.0, 15.0}
+	curTab := make([]float64, len(sp))
+	for i, v := range sp {
+		curTab[i] = trueDT(v) - 100.0
+	}
+
+	xAxis := []float64{100, 300, 600}
+	yAxis := []float64{1000, 3000, 5000}
+	bfMap := make([]float64, len(xAxis)*len(yAxis))
+	for i := range bfMap {
+		bfMap[i] = 1.00
+	}
+
+	// Generate 25 steady rows per airmass level across 9 bins (130..560 mg/c)
+	// with realistic battery voltage variation (13.0..14.2 V) and slight lambda variation
+	var times, maf, rpm, tInj, uBatt, lamExt, lamInt, tEng, tAir, fcut []float64
+	ts := 0.0
+	afrStoich := 14.70
+	for bin := 0; bin < 9; bin++ {
+		mVal := 135.0 + float64(bin)*50.0
+		for k := 0; k < 25; k++ {
+			v := 13.0 + float64(k%7)*0.2 // 13.0 .. 14.2 V
+			// Suppose ECU commands pulse width using its true physics:
+			// True fuel needed for lam=1.0 is X_true = (mVal * 1.0 / 14.7) * 1000 ug
+			// If measured lambda is lam (e.g., 0.98..1.02), then actual fuel delivered
+			// was X_true / lam, so actual PW is trueDT(v) + (X_true / lam) * (60 / trueIC)
+			lam := 0.98 + float64(k%5)*0.01
+			xUg := (mVal * 1.0 / afrStoich) * 1000.0
+			pw := trueDT(v) + (xUg/lam)*(60.0/trueIC)
+
+			times = append(times, ts)
+			maf = append(maf, mVal)
+			rpm = append(rpm, 2500)
+			tInj = append(tInj, pw)
+			uBatt = append(uBatt, v*10.0) // also tests deci-volt normalization (>30 -> /10)
+			lamExt = append(lamExt, lam)
+			lamInt = append(lamInt, 0.0)
+			tEng = append(tEng, 90)
+			tAir = append(tAir, 25)
+			fcut = append(fcut, 0)
+			ts += 0.1
+		}
+	}
+
+	cfg := DefaultTuningSettings()
+	cfg.EnableWidebandLagShift = false
+
+	res := AnalyzeInjectors(InjectorAnalysisConfig{
+		Files: []LogFileData{{
+			Name:  "synth_inj.csv",
+			Times: times,
+			Series: map[string][]float64{
+				"MAF.m_AirInlet":        maf,
+				"ActualIn.n_Engine":     rpm,
+				"BFuelProt.t_InjActual": tInj,
+				"ActualIn.U_Batt":       uBatt,
+				"Lambda.External":       lamExt,
+				"Lambda.LambdaInt":      lamInt,
+				"ActualIn.T_Engine":     tEng,
+				"ActualIn.T_AirInlet":   tAir,
+				"FCut.CutStatus":        fcut,
+			},
+			N: len(times),
+		}},
+		Model: InjectorModel{
+			InjectorConst: 261.0,
+			BattCorrSP:    sp,
+			BattCorrTab:   curTab,
+			AirXSP:        xAxis,
+			RpmYSP:        yAxis,
+			BFuelMap:      bfMap,
+			EthanolPct:    0,
+		},
+		Settings:  cfg,
+		VRef:      vRef,
+		NumBins:   9,
+		MinPerBin: 15,
+	})
+
+	if !res.RegressionOK {
+		t.Fatalf("regression failed: %s", res.RegressionNote)
+	}
+	if math.Abs(res.SuggestedIC-trueIC) > 0.5 {
+		t.Errorf("SuggestedIC = %.3f, want %.3f", res.SuggestedIC, trueIC)
+	}
+	if math.Abs(res.SuggestedDT-trueDT(vRef)) > 2.0 {
+		t.Errorf("SuggestedDT = %.2f us, want %.2f us", res.SuggestedDT, trueDT(vRef))
+	}
+	if math.Abs(res.DeltaDT-100.0) > 2.0 {
+		t.Errorf("DeltaDT = %.2f us, want +100.0 us", res.DeltaDT)
+	}
+	for i, b := range res.BinsStepA {
+		if math.Abs(b.ResidualAfterPc) > 0.5 {
+			t.Errorf("bin %d residual after = %.2f%%, want ~0%%", i, b.ResidualAfterPc)
+		}
+	}
+}

@@ -81,6 +81,7 @@ type MatrixBuilder struct {
 	values      map[string][]float64
 	order       []string
 	loadedFiles []string
+	logFiles    []LogFileData
 	nrecords    int
 
 	xSeries, ySeries, zSeries string
@@ -137,6 +138,7 @@ type MatrixBuilder struct {
 	// fuelUpdater and callback for adjusting BFuelCal.Map
 	fuelUpdater     FuelUpdater
 	OnUpdateFuelMap func(mb *MatrixBuilder)
+	tuningSettings  TuningSettings
 
 	content fyne.CanvasObject
 }
@@ -147,6 +149,24 @@ func (mb *MatrixBuilder) SetFuelUpdater(u FuelUpdater) {
 
 func (mb *MatrixBuilder) SetOnUpdateFuelMap(fn func(*MatrixBuilder)) {
 	mb.OnUpdateFuelMap = fn
+}
+
+// LogFiles returns the per-file chronological log data loaded in MatrixBuilder.
+func (mb *MatrixBuilder) LogFiles() []LogFileData {
+	return mb.logFiles
+}
+
+// TuningSettings returns the active persistent tuning settings.
+func (mb *MatrixBuilder) TuningSettings() TuningSettings {
+	if mb.tuningSettings.MinValidSamples <= 0 {
+		mb.tuningSettings = LoadTuningSettings()
+	}
+	return mb.tuningSettings
+}
+
+// SetTuningSettings updates the active tuning settings.
+func (mb *MatrixBuilder) SetTuningSettings(s TuningSettings) {
+	mb.tuningSettings = s
 }
 
 // filterChild is one editable node in the visual filter tree: either a group or
@@ -429,9 +449,18 @@ func (mb *MatrixBuilder) buildUI() {
 		}
 	})
 
+	settingsBtn := widget.NewButtonWithIcon("Settings", theme.SettingsIcon(), func() {
+		ShowTuningSettingsDialog(nil, mb.TuningSettings(), func(s TuningSettings) {
+			mb.SetTuningSettings(s)
+			mb.status.SetText("Saved tuning settings")
+		}, func() (float64, float64, int, error) {
+			return AutoCalibrateWidebandLag(mb.logFiles, mb.TuningSettings())
+		})
+	})
+
 	bottomBar := container.NewBorder(nil, nil, nil,
 		container.NewHBox(widget.NewLabel("View"), mb.viewSelect),
-		container.NewHBox(buildBtn, updateFuelBtn),
+		container.NewHBox(buildBtn, updateFuelBtn, settingsBtn),
 	)
 
 	mb.xBox = container.NewHBox()
@@ -1323,6 +1352,7 @@ func (mb *MatrixBuilder) openLogDialog() {
 		go func() {
 			type parsed struct {
 				name  string
+				times []float64
 				local map[string][]float64
 				n     int
 			}
@@ -1330,14 +1360,14 @@ func (mb *MatrixBuilder) openLogDialog() {
 			var failed int
 			for _, r := range readers {
 				name := r.URI().Name()
-				local, n, err := parseLog(name, r)
+				times, local, n, err := parseLog(name, r)
 				r.Close()
 				if err != nil {
 					log.Println("matrixbuilder:", err)
 					failed++
 					continue
 				}
-				ok = append(ok, parsed{name, local, n})
+				ok = append(ok, parsed{name, times, local, n})
 			}
 
 			fyne.Do(func() {
@@ -1345,7 +1375,7 @@ func (mb *MatrixBuilder) openLogDialog() {
 					pm.Hide()
 				}
 				for _, p := range ok {
-					mb.mergeLog(p.name, p.local, p.n)
+					mb.mergeLog(p.name, p.times, p.local, p.n)
 				}
 				mb.rebuildOrder()
 				mb.refreshSeriesOptions()
@@ -1360,13 +1390,13 @@ func (mb *MatrixBuilder) openLogDialog() {
 	}, "Log file", "t5l", "t7l", "t8l", "csv", "bpl")
 }
 
-// parseLog reads a single log file into a row-aligned series map, padding gaps
-// with NaN. It touches no shared state, so it is safe to call off the UI
-// goroutine.
-func parseLog(name string, r io.Reader) (map[string][]float64, int, error) {
+// parseLog reads a single log file into elapsed timestamps and a row-aligned
+// series map, padding gaps with NaN. It touches no shared state, so it is safe
+// to call off the UI goroutine.
+func parseLog(name string, r io.Reader) ([]float64, map[string][]float64, int, error) {
 	lf, err := logfile.Open(name, r)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
 	defer lf.Close()
 
@@ -1380,14 +1410,24 @@ func parseLog(name string, r io.Reader) (map[string][]float64, int, error) {
 		}
 	}
 	if n == 0 {
-		return nil, 0, fmt.Errorf("%s contains no records", name)
+		return nil, nil, 0, fmt.Errorf("%s contains no records", name)
 	}
-	return local, n, nil
+	times := make([]float64, n)
+	t0 := lf.RecordAt(0).Time
+	for i := 0; i < n; i++ {
+		ts := lf.RecordAt(i).Time
+		if !t0.IsZero() && !ts.IsZero() {
+			times[i] = ts.Sub(t0).Seconds()
+		} else {
+			times[i] = float64(i) * 0.1
+		}
+	}
+	return times, local, n, nil
 }
 
 // mergeLog merges a parsed log into the global series set, padding so all
 // series stay row-aligned. Must run on the UI goroutine.
-func (mb *MatrixBuilder) mergeLog(name string, local map[string][]float64, n int) {
+func (mb *MatrixBuilder) mergeLog(name string, times []float64, local map[string][]float64, n int) {
 	base := mb.nrecords
 	for k, arr := range local {
 		cur, ok := mb.values[k]
@@ -1403,12 +1443,19 @@ func (mb *MatrixBuilder) mergeLog(name string, local map[string][]float64, n int
 	}
 	mb.nrecords = base + n
 	mb.loadedFiles = append(mb.loadedFiles, name)
+	mb.logFiles = append(mb.logFiles, LogFileData{
+		Name:   name,
+		Times:  times,
+		Series: local,
+		N:      n,
+	})
 }
 
 func (mb *MatrixBuilder) clearLogs() {
 	mb.values = make(map[string][]float64)
 	mb.order = nil
 	mb.loadedFiles = nil
+	mb.logFiles = nil
 	mb.nrecords = 0
 	mb.built = false
 	mb.refreshSeriesOptions()

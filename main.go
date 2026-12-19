@@ -24,22 +24,103 @@ import (
 	"github.com/roffe/txlogger/pkg/ipc"
 	"github.com/roffe/txlogger/pkg/presets"
 	"github.com/roffe/txlogger/pkg/theme"
+	"github.com/roffe/txlogger/pkg/tuningpack"
 	"github.com/roffe/txlogger/pkg/widgets"
 	"github.com/roffe/txlogger/pkg/windows"
+	symbol "github.com/roffe/ecusymbol"
+	"time"
 )
 
 var (
 	workDirectory          string
 	allowMultipleInstances = false
+	cliBinPath             string
+	cliExportSnapshot      string
+	cliSnapshotFilter      string
+	cliImportPatch         string
+	cliPatchOutPath        string
 )
 
 func init() {
 	log.SetFlags(log.LstdFlags | log.Lshortfile)
 	flag.StringVar(&workDirectory, "d", "", "working directory")
 	flag.BoolVar(&allowMultipleInstances, "m", false, "allow multiple instances")
+	flag.StringVar(&cliBinPath, "bin", "", "binary file path for headless snapshot export or patch import")
+	flag.StringVar(&cliExportSnapshot, "export-snapshot", "", "export bin snapshot JSON to path and exit")
+	flag.StringVar(&cliSnapshotFilter, "snapshot-filter", "core", "snapshot filter: core or all")
+	flag.StringVar(&cliImportPatch, "import-patch", "", "import tuning patch JSON and exit")
+	flag.StringVar(&cliPatchOutPath, "out", "", "output .bin path for -import-patch (defaults to <bin>_patched_<timestamp>.bin)")
 	flag.Parse()
 
 	log.SetFlags(log.Lshortfile | log.Lmicroseconds)
+}
+
+func runHeadlessTuningPack() bool {
+	if cliExportSnapshot == "" && cliImportPatch == "" {
+		return false
+	}
+	if cliBinPath == "" {
+		fmt.Fprintln(os.Stderr, "error: -bin <file.bin> is required with -export-snapshot or -import-patch")
+		os.Exit(1)
+	}
+	raw, err := os.ReadFile(cliBinPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error reading %s: %v\n", cliBinPath, err)
+		os.Exit(1)
+	}
+	ecuType, fw, err := symbol.Load(cliBinPath, raw, func(string) {})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error loading binary: %v\n", err)
+		os.Exit(1)
+	}
+	if cliExportSnapshot != "" {
+		filter := tuningpack.FilterCoreTuningMaps
+		if strings.EqualFold(cliSnapshotFilter, "all") {
+			filter = tuningpack.FilterAllCalibration
+		}
+		snap, err := tuningpack.ExportBinSnapshot(ecuType, fw, cliBinPath, raw, filter)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error exporting snapshot: %v\n", err)
+			os.Exit(1)
+		}
+		if err := tuningpack.WriteBinSnapshot(cliExportSnapshot, snap); err != nil {
+			fmt.Fprintf(os.Stderr, "error writing snapshot: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Exported %d symbols to %s (sha256=%s)\n", snap.SymbolCount, cliExportSnapshot, snap.BinSHA256)
+	}
+	if cliImportPatch != "" {
+		patch, err := tuningpack.ReadTuningPatch(cliImportPatch)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error reading patch: %v\n", err)
+			os.Exit(1)
+		}
+		val := tuningpack.ValidatePatch(ecuType, fw, raw, patch)
+		if val.SHA256Mismatch {
+			fmt.Fprintf(os.Stderr, "warning: target_bin_sha256 mismatch (expected %s, got %s)\n", val.ExpectedSHA256, val.ActualSHA256)
+		}
+		if len(val.Errors) > 0 {
+			for _, e := range val.Errors {
+				fmt.Fprintf(os.Stderr, "validation error: %s\n", e)
+			}
+			os.Exit(1)
+		}
+		outPath := cliPatchOutPath
+		if outPath == "" {
+			outPath = tuningpack.DefaultPatchedFilename(cliBinPath, time.Now())
+		}
+		if strings.EqualFold(filepath.Clean(outPath), filepath.Clean(cliBinPath)) {
+			fmt.Fprintln(os.Stderr, "error: refusing to overwrite source binary; specify a different -out path")
+			os.Exit(1)
+		}
+		applied, err := tuningpack.ApplyValidatedChanges(fw, val.Changes, outPath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error applying patch: %v\n", err)
+			os.Exit(1)
+		}
+		fmt.Printf("Applied %d symbol(s) to %s\n", applied, outPath)
+	}
+	return true
 }
 
 // Unfortunately Fyne installs its own signal handler that needs to be overridden to allow graceful shutdown on SIGINT/SIGTERM.
@@ -57,6 +138,9 @@ func signalHandler(mw *windows.MainWindow) {
 
 func main() {
 	if widgets.RunFileChild() {
+		return
+	}
+	if runHeadlessTuningPack() {
 		return
 	}
 
