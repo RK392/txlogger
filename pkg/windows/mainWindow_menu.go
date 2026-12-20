@@ -48,6 +48,7 @@ import (
 	"github.com/roffe/txlogger/pkg/widgets/progressmodal"
 	"github.com/roffe/txlogger/pkg/widgets/rescaler"
 	"github.com/roffe/txlogger/pkg/widgets/seedkey"
+	"github.com/roffe/txlogger/pkg/widgets/settings"
 	"github.com/roffe/txlogger/pkg/widgets/shortcuts"
 	"github.com/roffe/txlogger/pkg/widgets/symbolbrowser"
 	"github.com/roffe/txlogger/pkg/widgets/trionic5/pgmmod"
@@ -72,20 +73,24 @@ func (mw *MainWindow) setupMenu() {
 			cb := func(r fyne.URIReadCloser) {
 				defer r.Close()
 				filename := r.URI().Path()
+				mw.rememberDialogDir(settings.PrefsDialogDirOpenLog, filename)
 				mw.Log("opening logfile " + filename)
 				sz := mw.Window.Content().Size()
 				p := fyne.NewPos(sz.Width/2, sz.Height/2)
 				mw.LoadLogfile(filename, r, p)
 			}
-			widgets.SelectFile(cb, "Log file", "csv", "bpl", "t5l", "t7l", "t8l")
+			dir := mw.dialogDir(settings.PrefsDialogDirOpenLog, mw.settings.GetLogPath)
+			widgets.SelectFileInDir(dir, cb, "Log file", "csv", "bpl", "t5l", "t7l", "t8l")
 		}),
 		fyne.NewMenuItemWithIcon("Open log in new window", theme.DocumentIcon(), func() {
 			cb := func(r fyne.URIReadCloser) {
 				defer r.Close()
 				filename := r.URI().Path()
+				mw.rememberDialogDir(settings.PrefsDialogDirOpenLog, filename)
 				mw.LoadLogfileCombined(filename, r, fyne.Position{}, true)
 			}
-			widgets.SelectFile(cb, "Log file", "t5l", "t7l", "t8l", "csv", "bpl")
+			dir := mw.dialogDir(settings.PrefsDialogDirOpenLog, mw.settings.GetLogPath)
+			widgets.SelectFileInDir(dir, cb, "Log file", "t5l", "t7l", "t8l", "csv", "bpl")
 		}),
 		fyne.NewMenuItemWithIcon("Open log folder", theme.FolderIcon(), func() {
 			var cmd *exec.Cmd
@@ -677,13 +682,15 @@ func (mw *MainWindow) loadBinary() {
 	cb := func(r fyne.URIReadCloser) {
 		defer r.Close()
 		filename := r.URI().Path()
+		mw.rememberDialogDir(settings.PrefsDialogDirOpenBin, filename)
 		if err := mw.LoadSymbolsFromFile(filename); err != nil {
 			mw.Error(err)
 			// common.ShowError("Darn it!", err)
 			return
 		}
 	}
-	widgets.SelectFile(cb, "Binary file", "bin")
+	dir := mw.dialogDir(settings.PrefsDialogDirOpenBin, defaultBinDir)
+	widgets.SelectFileInDir(dir, cb, "Binary file", "bin")
 }
 
 var openMapLock sync.Mutex

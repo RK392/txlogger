@@ -74,8 +74,12 @@ func SelectFolderWithTitle(title string, callback func(str string)) {
 }
 
 func SelectFile(callback func(r fyne.URIReadCloser), desc string, exts ...string) {
+	SelectFileInDir("", callback, desc, exts...)
+}
+
+func SelectFileInDir(dir string, callback func(r fyne.URIReadCloser), desc string, exts ...string) {
 	go func() {
-		paths, ok := pick(opOpenFile, browse.Options{Title: "Open " + desc, Filters: []browse.Filter{{Name: desc, Extensions: exts}}})
+		paths, ok := pick(opOpenFile, browse.Options{Title: "Open " + desc, Dir: dir, Filters: []browse.Filter{{Name: desc, Extensions: exts}}})
 		if !ok {
 			return
 		}
@@ -114,8 +118,13 @@ func SelectFiles(callback func(rc []fyne.URIReadCloser), desc string, exts ...st
 
 // SaveFile asks for a file to save to, name is the suggested file name.
 func SaveFile(callback func(str string), desc, ext, name string) {
+	SaveFileInDir("", callback, desc, ext, name)
+}
+
+// SaveFileInDir asks for a file to save to, starting in dir, with name as the suggested file name.
+func SaveFileInDir(dir string, callback func(str string), desc, ext, name string) {
 	go func() {
-		paths, ok := pick(opSaveFile, browse.Options{Title: "Save " + desc, Name: name, Filters: []browse.Filter{{Name: desc, Extensions: []string{ext}}}})
+		paths, ok := pick(opSaveFile, browse.Options{Title: "Save " + desc, Dir: dir, Name: name, Filters: []browse.Filter{{Name: desc, Extensions: []string{ext}}}})
 		if !ok {
 			return
 		}

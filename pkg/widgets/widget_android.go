@@ -49,6 +49,10 @@ func SelectFile(callback func(r fyne.URIReadCloser), desc string, exts ...string
 	d.Show()
 }
 
+func SelectFileInDir(_ string, callback func(r fyne.URIReadCloser), desc string, exts ...string) {
+	SelectFile(callback, desc, exts...)
+}
+
 // SelectFiles picks a single file, the Android picker has no multi-select.
 func SelectFiles(callback func(rc []fyne.URIReadCloser), desc string, exts ...string) {
 	SelectFile(func(r fyne.URIReadCloser) { callback([]fyne.URIReadCloser{r}) }, desc, exts...)
@@ -57,6 +61,10 @@ func SelectFiles(callback func(rc []fyne.URIReadCloser), desc string, exts ...st
 // ponytail: callers write to the path after the callback returns, a content
 // URI needs a writer; add a copy-back when saving on Android is needed.
 func SaveFile(callback func(str string), desc, ext, name string) {
+	SaveFileInDir("", callback, desc, ext, name)
+}
+
+func SaveFileInDir(_ string, callback func(str string), desc, ext, name string) {
 	dialog.ShowError(errors.New("saving files is not supported on Android yet"), mainWindow())
 }
 

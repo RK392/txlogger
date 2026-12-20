@@ -260,6 +260,7 @@ func (sw *Widget) newAIControls() {
 // resets to the default <home>/txlogger), ensures its directory tree exists,
 // reopens the debug log there, and keeps dependent UI labels in sync.
 func (sw *Widget) applySettingsDir(dir string) {
+	oldSettingsDir, _ := common.GetSettingsDir()
 	oldDefaultLogPath, _ := common.GetLogPath()
 
 	dir = strings.TrimSpace(dir)
@@ -280,6 +281,17 @@ func (sw *Widget) applySettingsDir(dir string) {
 	}
 	sw.settingsDir.SetText(activeDir)
 
+	// Clear any remembered per-button dialog directory that pointed inside the
+	// previous settings folder so those buttons pick up the new subfolders.
+	if oldSettingsDir != "" && !strings.EqualFold(filepath.Clean(oldSettingsDir), filepath.Clean(activeDir)) {
+		p := prefs()
+		for _, key := range dialogDirPrefKeys {
+			if saved := strings.TrimSpace(p.String(key)); saved != "" && pathWithinDir(oldSettingsDir, saved) {
+				p.SetString(key, "")
+			}
+		}
+	}
+
 	curLogPref := prefLogPath.get()
 	if curLogPref == "" || curLogPref == oldDefaultLogPath {
 		if newLogPath, err := common.GetLogPath(); err == nil {
@@ -291,6 +303,14 @@ func (sw *Widget) applySettingsDir(dir string) {
 			fyne.LogError("Could not get log path", err)
 		}
 	}
+}
+
+func pathWithinDir(base, target string) bool {
+	rel, err := filepath.Rel(filepath.Clean(base), filepath.Clean(target))
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // --- preference hydration --------------------------------------------------

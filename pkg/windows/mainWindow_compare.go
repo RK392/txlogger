@@ -21,6 +21,7 @@ import (
 	"github.com/roffe/txlogger/pkg/widgets"
 	"github.com/roffe/txlogger/pkg/widgets/mapviewer"
 	"github.com/roffe/txlogger/pkg/widgets/multiwindow"
+	"github.com/roffe/txlogger/pkg/widgets/settings"
 	"github.com/roffe/txlogger/pkg/widgets/symbolcompare"
 )
 
@@ -35,8 +36,10 @@ func (mw *MainWindow) openSymbolCompare() {
 		mw.Error(errors.New("stop logging before comparing binaries"))
 		return
 	}
-	widgets.SelectFile(func(r fyne.URIReadCloser) {
+	dir := mw.dialogDir(settings.PrefsDialogDirCompareBin, defaultBinDir)
+	widgets.SelectFileInDir(dir, func(r fyne.URIReadCloser) {
 		defer r.Close()
+		mw.rememberDialogDir(settings.PrefsDialogDirCompareBin, r.URI().Path())
 		data, err := io.ReadAll(r)
 		if err != nil {
 			mw.Error(err)
@@ -174,7 +177,9 @@ func (mw *MainWindow) showSymbolCompare(typ symbol.ECUType, otherName string, ot
 				}
 				stem := strings.TrimSuffix(curName, filepath.Ext(curName))
 				defaultName := fmt.Sprintf("patch_%s_diff.json", stem)
-				widgets.SaveFile(func(dst string) {
+				dir := mw.dialogDir(settings.PrefsDialogDirExportSnap, defaultSnapshotsDir)
+				widgets.SaveFileInDir(dir, func(dst string) {
+					mw.rememberDialogDir(settings.PrefsDialogDirExportSnap, dst)
 					if err := tuningpack.WriteTuningPatch(dst, patch); err != nil {
 						mw.Error(err)
 						return

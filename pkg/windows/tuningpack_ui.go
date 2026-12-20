@@ -16,6 +16,7 @@ import (
 	symbol "github.com/roffe/ecusymbol"
 	"github.com/roffe/txlogger/pkg/tuningpack"
 	"github.com/roffe/txlogger/pkg/widgets"
+	"github.com/roffe/txlogger/pkg/widgets/settings"
 )
 
 // exportBinSnapshotDialog lets the user choose a filter preset (or pick
@@ -169,7 +170,9 @@ func (mw *MainWindow) exportBinSnapshotDialog() {
 			stem := strings.TrimSuffix(filepath.Base(mw.filename), filepath.Ext(mw.filename))
 			defaultName = stem + "_snapshot.json"
 		}
-		widgets.SaveFile(func(dst string) {
+		dir := mw.dialogDir(settings.PrefsDialogDirExportSnap, defaultSnapshotsDir)
+		widgets.SaveFileInDir(dir, func(dst string) {
+			mw.rememberDialogDir(settings.PrefsDialogDirExportSnap, dst)
 			if err := tuningpack.WriteBinSnapshot(dst, snap); err != nil {
 				mw.Error(err)
 				return
@@ -192,12 +195,14 @@ func (mw *MainWindow) importTuningPatchDialog() {
 		return
 	}
 
-	widgets.SelectFile(func(r fyne.URIReadCloser) {
+	dir := mw.dialogDir(settings.PrefsDialogDirImportSnap, defaultSnapshotsDir)
+	widgets.SelectFileInDir(dir, func(r fyne.URIReadCloser) {
 		if r == nil {
 			return
 		}
 		patchPath := r.URI().Path()
 		r.Close()
+		mw.rememberDialogDir(settings.PrefsDialogDirImportSnap, patchPath)
 
 		patch, err := tuningpack.ReadTuningPatch(patchPath)
 		if err != nil {

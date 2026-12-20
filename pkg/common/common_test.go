@@ -116,6 +116,7 @@ var pathGetters = []struct {
 	{"GetMatrixBuilderPath", GetMatrixBuilderPath, "matrixbuilder"},
 	{"GetScriptsPath", GetScriptsPath, "scripts"},
 	{"GetBinPath", GetBinPath, "bins"},
+	{"GetSnapshotsPath", GetSnapshotsPath, "snapshots"},
 }
 
 // GetComponentPath places every component under <base>/txlogger/.
@@ -205,7 +206,7 @@ func TestCreatetxloggerDirs(t *testing.T) {
 	if err := CreatetxloggerDirs([]string{"T5", "T7", "T8"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, sub := range []string{"logs", "layouts", "bins", "adscanner", "dashboards", "scripts/T5", "scripts/T7", "scripts/T8"} {
+	for _, sub := range []string{"logs", "layouts", "bins", "adscanner", "dashboards", "snapshots", "scripts/T5", "scripts/T7", "scripts/T8"} {
 		p := filepath.Join(home, "txlogger", filepath.FromSlash(sub))
 		if fi, err := os.Stat(p); err != nil || !fi.IsDir() {
 			t.Errorf("%s missing: %v", sub, err)

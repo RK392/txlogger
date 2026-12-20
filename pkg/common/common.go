@@ -145,6 +145,10 @@ func GetBinPath() (string, error) {
 	return getComponentDir("bins")
 }
 
+func GetSnapshotsPath() (string, error) {
+	return getComponentDir("snapshots")
+}
+
 func GetComponentPath(base, typ string) string {
 	return filepath.Join(base, "txlogger", typ)
 }
@@ -170,8 +174,9 @@ func CreatetxloggerDirs(ecus []string) error {
 	bins := filepath.Join(path, "bins")
 	adscanner := filepath.Join(path, "adscanner")
 	dashboards := filepath.Join(path, "dashboards")
+	snapshots := filepath.Join(path, "snapshots")
 
-	dirs := []string{logs, layouts, bins, adscanner, dashboards}
+	dirs := []string{logs, layouts, bins, adscanner, dashboards, snapshots}
 	for _, ecu := range ecus {
 		dirs = append(dirs, filepath.Join(path, "scripts", ecu))
 	}

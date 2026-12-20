@@ -54,6 +54,15 @@ func TestSettingsDirChangeAndReset(t *testing.T) {
 	if fi, err := os.Stat(filepath.Join(custom, "layouts")); err != nil || !fi.IsDir() {
 		t.Fatalf("layouts subdir not created under %q: %v", custom, err)
 	}
+	if fi, err := os.Stat(filepath.Join(custom, "snapshots")); err != nil || !fi.IsDir() {
+		t.Fatalf("snapshots subdir not created under %q: %v", custom, err)
+	}
+
+	// Dialog dirs pointing inside the old settings folder are cleared on switch,
+	// while custom dirs outside the settings folder are preserved.
+	outsideDir := filepath.Join(t.TempDir(), "external-bins")
+	a.Preferences().SetString(PrefsDialogDirOpenBin, filepath.Join(custom, "bins"))
+	a.Preferences().SetString(PrefsDialogDirCompareBin, outsideDir)
 
 	// A custom log folder override is preserved when changing settings folder.
 	customLogs := filepath.Join(t.TempDir(), "my-logs")
@@ -73,5 +82,11 @@ func TestSettingsDirChangeAndReset(t *testing.T) {
 	}
 	if sw.logPath.Text != customLogs {
 		t.Fatalf("custom logPath = %q, want %q preserved", sw.logPath.Text, customLogs)
+	}
+	if got := a.Preferences().String(PrefsDialogDirOpenBin); got != "" {
+		t.Fatalf("PrefsDialogDirOpenBin = %q, want cleared after settings dir change", got)
+	}
+	if got := a.Preferences().String(PrefsDialogDirCompareBin); got != outsideDir {
+		t.Fatalf("PrefsDialogDirCompareBin = %q, want %q preserved", got, outsideDir)
 	}
 }

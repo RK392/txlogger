@@ -14,10 +14,23 @@ func prefs() fyne.Preferences {
 
 // Exported preference keys read directly by other packages.
 const (
-	PrefsNvdm        = "nvdm"
-	PrefsBoot        = "boot"
-	PrefsSettingsDir = "settingsDir"
+	PrefsNvdm                   = "nvdm"
+	PrefsBoot                   = "boot"
+	PrefsSettingsDir            = "settingsDir"
+	PrefsDialogDirOpenBin       = "dialogDir.openBin"
+	PrefsDialogDirCompareBin    = "dialogDir.compareBin"
+	PrefsDialogDirOpenLog       = "dialogDir.openLog"
+	PrefsDialogDirExportSnap    = "dialogDir.exportSnapshot"
+	PrefsDialogDirImportSnap    = "dialogDir.importSnapshot"
 )
+
+var dialogDirPrefKeys = []string{
+	PrefsDialogDirOpenBin,
+	PrefsDialogDirCompareBin,
+	PrefsDialogDirOpenLog,
+	PrefsDialogDirExportSnap,
+	PrefsDialogDirImportSnap,
+}
 
 // --- typed preference descriptors ------------------------------------------
 //
