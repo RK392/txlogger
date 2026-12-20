@@ -252,8 +252,8 @@ func TestGearAndTorqueGate(t *testing.T) {
 	}
 }
 
-// Test 3: Pedal map top-2-row seed and restore round-trip (original_bin untouched).
-func TestPedalMapTopTwoRowSeedAndRestore(t *testing.T) {
+// Test 3: Pedal map ceiling clamp and restore round-trip (original_bin untouched).
+func TestPedalMapClampAndRestore(t *testing.T) {
 	origBytes := []byte{0xAA, 0xBB, 0xCC, 0xDD}
 	fw := newFakeOpenT7FW()
 	writer := newFakeRAMWriter(0)
@@ -264,29 +264,43 @@ func TestPedalMapTopTwoRowSeedAndRestore(t *testing.T) {
 	sym := fw.GetByName(PedalMapSymbol)
 	before := sym.Float64s()
 
-	if err := seeder.SeedTopTwoRows(900); err != nil {
-		t.Fatalf("SeedTopTwoRows(900): %v", err)
+	// Clamp to 750 mg/c: cells <= 750 stay untouched; cells > 750 (800, 820, 900, 950, 1000, 1020) clamp to 750
+	if err := seeder.ClampPedalMap(750); err != nil {
+		t.Fatalf("ClampPedalMap(750): %v", err)
 	}
 	if !seeder.IsModified() {
 		t.Fatal("expected seeder.IsModified() == true")
 	}
 
-	seeded := sym.Float64s()
-	// Bottom 2 rows (indices 0..7) must be untouched; top 2 rows (indices 8..15) must all be 900
-	for i := 0; i < 8; i++ {
-		if seeded[i] != before[i] {
-			t.Errorf("bottom row idx %d changed from %v to %v", i, before[i], seeded[i])
+	clamped := sym.Float64s()
+	for i, origVal := range before {
+		want := origVal
+		if want > 750 {
+			want = 750
 		}
-	}
-	for i := 8; i < 16; i++ {
-		if seeded[i] != 900 {
-			t.Errorf("top-2 row idx %d = %v, want 900", i, seeded[i])
+		if clamped[i] != want {
+			t.Errorf("clamped[%d] = %v, want %v (orig %v)", i, clamped[i], want, origVal)
 		}
 	}
 
-	// Restore original top two rows
-	if err := seeder.RestoreOriginalRows(); err != nil {
-		t.Fatalf("RestoreOriginalRows: %v", err)
+	// Raising ceiling to 950 mg/c should uncover original values up to 950 (clamping only 1000 and 1020)
+	if err := seeder.ClampPedalMap(950); err != nil {
+		t.Fatalf("ClampPedalMap(950): %v", err)
+	}
+	raised := sym.Float64s()
+	for i, origVal := range before {
+		want := origVal
+		if want > 950 {
+			want = 950
+		}
+		if raised[i] != want {
+			t.Errorf("raised[%d] = %v, want %v (orig %v)", i, raised[i], want, origVal)
+		}
+	}
+
+	// Restore full original pedal map
+	if err := seeder.RestoreOriginalMap(); err != nil {
+		t.Fatalf("RestoreOriginalMap: %v", err)
 	}
 	if seeder.IsModified() {
 		t.Fatal("expected seeder.IsModified() == false after restore")

@@ -134,14 +134,14 @@ func (st *Stepper) handleEnter() string {
 	switch st.State {
 	case StateSelectColumn:
 		st.State = StateSeedPedalRows
-		st.LastMessage = fmt.Sprintf("Column %.0f mg/c selected. Press [Enter] to seed PedalMap top 2 rows.", st.CurrentTargetMgC())
+		st.LastMessage = fmt.Sprintf("Column %.0f mg/c selected. Press [Enter] to clamp PedalMapCal.m_RequestMap ceiling.", st.CurrentTargetMgC())
 
 	case StateSeedPedalRows:
 		target := st.CurrentTargetMgC()
 		if st.OnSeedPedal != nil {
 			if err := st.OnSeedPedal(target); err != nil {
 				st.LastUploadFailed = true
-				st.LastMessage = fmt.Sprintf("Seed failed (UNSYNCED): %v — press [Enter] to retry or [Esc] to abort.", err)
+				st.LastMessage = fmt.Sprintf("Pedal clamp failed (UNSYNCED): %v — press [Enter] to retry or [Esc] to abort.", err)
 				return st.LastMessage
 			}
 		}
@@ -150,7 +150,7 @@ func (st *Stepper) handleEnter() string {
 		if st.OnStartCapture != nil {
 			st.OnStartCapture(target)
 		}
-		st.LastMessage = fmt.Sprintf("Pedal rows seeded to %.0f mg/c. Capturing pull — press [Enter] when pull is complete.", target)
+		st.LastMessage = fmt.Sprintf("PedalMap clamped to <= %.0f mg/c. Capturing pull — press [Enter] when pull is complete.", target)
 
 	case StateCapturePull:
 		if st.OnFinishCapture != nil {

@@ -159,7 +159,7 @@ func (w *Widget) wireStepperHooks() {
 	w.stepper.OnSeedPedal = func(targetMgC float64) error {
 		w.refreshWriter()
 		w.session.Arm()
-		return w.seeder.SeedTopTwoRows(targetMgC)
+		return w.seeder.ClampPedalMap(targetMgC)
 	}
 	w.stepper.OnStartCapture = func(targetMgC float64) {
 		w.mu.Lock()
@@ -228,18 +228,18 @@ func (w *Widget) promptRestorePedalDialog() {
 		return
 	}
 	dialog.ShowConfirm(
-		"Restore Original Pedal Rows?",
-		"PedalMapCal.m_RequestMap top two rows were modified during this Live Tune session.\nRestore the original top two rows to SRAM now?",
+		"Restore Original Pedal Map?",
+		"PedalMapCal.m_RequestMap was clamped during this Live Tune session.\nRestore the original PedalMapCal.m_RequestMap to SRAM now?",
 		func(yes bool) {
 			if !yes {
 				return
 			}
 			w.refreshWriter()
 			w.session.Arm()
-			if err := w.seeder.RestoreOriginalRows(); err != nil {
-				w.appendConsole("Failed to restore pedal rows: " + err.Error())
+			if err := w.seeder.RestoreOriginalMap(); err != nil {
+				w.appendConsole("Failed to restore pedal map: " + err.Error())
 			} else {
-				w.appendConsole("Restored original PedalMapCal.m_RequestMap top two rows to SRAM.")
+				w.appendConsole("Restored original PedalMapCal.m_RequestMap to SRAM.")
 			}
 			w.refreshUI()
 		},
@@ -372,29 +372,29 @@ func (w *Widget) buildUI() {
 			}
 		}
 	})
-	seedNowBtn := widget.NewButtonWithIcon("Seed Top 2 Pedal Rows", theme.UploadIcon(), func() {
+	seedNowBtn := widget.NewButtonWithIcon("Clamp Pedal Map to Target", theme.UploadIcon(), func() {
 		w.refreshWriter()
 		w.session.Arm()
-		if err := w.seeder.SeedTopTwoRows(w.stepper.CurrentTargetMgC()); err != nil {
-			w.appendConsole("Seed error: " + err.Error())
+		if err := w.seeder.ClampPedalMap(w.stepper.CurrentTargetMgC()); err != nil {
+			w.appendConsole("Pedal clamp error: " + err.Error())
 		} else {
-			w.appendConsole(fmt.Sprintf("Seeded PedalMapCal top 2 rows to %.0f mg/c", w.stepper.CurrentTargetMgC()))
+			w.appendConsole(fmt.Sprintf("Clamped PedalMapCal.m_RequestMap ceiling to %.0f mg/c", w.stepper.CurrentTargetMgC()))
 		}
 		w.refreshUI()
 	})
-	restorePedalBtn := widget.NewButtonWithIcon("Restore Original Pedal Rows", theme.ViewRefreshIcon(), func() {
+	restorePedalBtn := widget.NewButtonWithIcon("Restore Original Pedal Map", theme.ViewRefreshIcon(), func() {
 		w.refreshWriter()
 		w.session.Arm()
-		if err := w.seeder.RestoreOriginalRows(); err != nil {
+		if err := w.seeder.RestoreOriginalMap(); err != nil {
 			w.appendConsole("Restore pedal error: " + err.Error())
 		} else {
-			w.appendConsole("Restored original PedalMapCal top 2 rows.")
+			w.appendConsole("Restored original PedalMapCal.m_RequestMap.")
 		}
 		w.refreshUI()
 	})
 
 	seederPanel := container.NewVBox(
-		widget.NewLabelWithStyle("Pedal Map Seeder (PedalMapCal.m_RequestMap Top 2 Rows)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		widget.NewLabelWithStyle("Pedal Map Ceiling Clamp (PedalMapCal.m_RequestMap)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		container.NewBorder(nil, nil, widget.NewLabel("Targets (mg/c):"),
 			container.NewHBox(applyColsBtn, fromFuelAxisBtn, fromBoostAxisBtn),
 			w.colsEntry,

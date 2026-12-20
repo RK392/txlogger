@@ -9,17 +9,16 @@ import (
 
 const PedalMapSymbol = "PedalMapCal.m_RequestMap"
 
-// PedalSeeder snapshots the original top two pedal-demand rows of
-// PedalMapCal.m_RequestMap and seeds them with a controlled target m_Request
-// across all RPM columns via UploadSymbolWithRetry.
+// PedalSeeder snapshots the original PedalMapCal.m_RequestMap and clamps all
+// cells exceeding a target m_Request ceiling via UploadSymbolWithRetry, keeping
+// lower-demand cells untouched for normal drivability.
 type PedalSeeder struct {
 	session *Session
 
-	rows, cols    int
-	origSnapshot  []float64 // full original PedalMapCal.m_RequestMap values
-	origTopTwo    []float64 // original top two pedal rows (2*cols values)
-	modified      bool
-	seededTarget  float64
+	rows, cols   int
+	origSnapshot []float64 // full original PedalMapCal.m_RequestMap values
+	modified     bool
+	seededTarget float64
 }
 
 // NewPedalSeeder creates a PedalSeeder bound to session.
@@ -27,19 +26,19 @@ func NewPedalSeeder(session *Session) *PedalSeeder {
 	return &PedalSeeder{session: session}
 }
 
-// IsModified reports whether the top two pedal rows have been modified in this session.
+// IsModified reports whether PedalMapCal.m_RequestMap has been modified in this session.
 func (p *PedalSeeder) IsModified() bool {
 	return p.modified
 }
 
-// SeededTarget returns the last seeded target m_Request (mg/c).
+// SeededTarget returns the last applied ceiling target m_Request (mg/c).
 func (p *PedalSeeder) SeededTarget() float64 {
 	return p.seededTarget
 }
 
-// OriginalTopTwoRows returns a copy of the snapshotted original top two rows.
-func (p *PedalSeeder) OriginalTopTwoRows() []float64 {
-	return slices.Clone(p.origTopTwo)
+// OriginalSnapshot returns a copy of the snapshotted original pedal map values.
+func (p *PedalSeeder) OriginalSnapshot() []float64 {
+	return slices.Clone(p.origSnapshot)
 }
 
 func (p *PedalSeeder) resolveDimensions() (rows, cols int, sym *symbol.Symbol, err error) {
@@ -69,10 +68,11 @@ func (p *PedalSeeder) resolveDimensions() (rows, cols int, sym *symbol.Symbol, e
 	return 2, len(vals) / 2, sym, nil
 }
 
-// SeedTopTwoRows snapshots the original top two pedal-demand rows on first use,
-// fills both top rows across all RPM columns with targetMgC, and uploads to
-// SRAM via UploadSymbolWithRetry.
-func (p *PedalSeeder) SeedTopTwoRows(targetMgC float64) error {
+// ClampPedalMap snapshots the original PedalMapCal.m_RequestMap on first use,
+// clamps every cell above targetMgC down to targetMgC (starting from the
+// original snapshot so raising targetMgC later uncovers original values up to
+// the new ceiling), and uploads to SRAM via UploadSymbolWithRetry.
+func (p *PedalSeeder) ClampPedalMap(targetMgC float64) error {
 	if targetMgC <= 0 {
 		return fmt.Errorf("target airmass must be positive (got %.1f)", targetMgC)
 	}
@@ -80,18 +80,17 @@ func (p *PedalSeeder) SeedTopTwoRows(targetMgC float64) error {
 	if err != nil {
 		return err
 	}
-	cur := sym.Float64s()
 	if !p.modified && len(p.origSnapshot) == 0 {
 		p.rows = rows
 		p.cols = cols
-		p.origSnapshot = slices.Clone(cur)
-		p.origTopTwo = slices.Clone(cur[(rows-2)*cols:])
+		p.origSnapshot = slices.Clone(sym.Float64s())
 	}
 
-	updated := slices.Clone(cur)
-	start := (rows - 2) * cols
-	for i := start; i < rows*cols; i++ {
-		updated[i] = targetMgC
+	updated := slices.Clone(p.origSnapshot)
+	for i, v := range updated {
+		if v > targetMgC {
+			updated[i] = targetMgC
+		}
 	}
 	payload := sym.EncodeFloat64s(updated)
 	if err := p.session.UploadSymbolWithRetry(PedalMapSymbol, payload, DefaultMaxRetries, DefaultRetryDelaysMS); err != nil {
@@ -102,25 +101,17 @@ func (p *PedalSeeder) SeedTopTwoRows(targetMgC float64) error {
 	return nil
 }
 
-// RestoreOriginalRows restores the snapshotted top two pedal-demand rows back
-// into SRAM via UploadSymbolWithRetry (leaving original_bin untouched).
-func (p *PedalSeeder) RestoreOriginalRows() error {
-	if !p.modified || len(p.origTopTwo) == 0 {
+// RestoreOriginalMap restores the full snapshotted original PedalMapCal.m_RequestMap
+// back into SRAM via UploadSymbolWithRetry (leaving original_bin untouched).
+func (p *PedalSeeder) RestoreOriginalMap() error {
+	if !p.modified || len(p.origSnapshot) == 0 {
 		return nil
 	}
 	_, _, sym, err := p.resolveDimensions()
 	if err != nil {
 		return err
 	}
-	cur := sym.Float64s()
-	restored := slices.Clone(cur)
-	start := (p.rows - 2) * p.cols
-	if start >= 0 && start+len(p.origTopTwo) <= len(restored) {
-		copy(restored[start:], p.origTopTwo)
-	} else if len(p.origSnapshot) == len(restored) {
-		copy(restored, p.origSnapshot)
-	}
-	payload := sym.EncodeFloat64s(restored)
+	payload := sym.EncodeFloat64s(p.origSnapshot)
 	if err := p.session.UploadSymbolWithRetry(PedalMapSymbol, payload, DefaultMaxRetries, DefaultRetryDelaysMS); err != nil {
 		return err
 	}
