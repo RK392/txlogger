@@ -3,6 +3,7 @@
 package tuningpack
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -428,6 +429,104 @@ func WriteBinSnapshot(path string, snap *BinSnapshot) error {
 		return err
 	}
 	return os.WriteFile(path, raw, 0o644)
+}
+
+// WriteTuningPatch writes patch as formatted JSON to path.
+func WriteTuningPatch(path string, patch *TuningPatch) error {
+	raw, err := json.MarshalIndent(patch, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, raw, 0o644)
+}
+
+// BuildDiffPatch compares baseFW against sourceFW and builds a TuningPatch
+// containing ONLY symbols whose flash data differs between the two binaries,
+// taking the new values from sourceFW and targeting baseFW (target_bin_sha256).
+func BuildDiffPatch(
+	ecuType symbol.ECUType,
+	baseFW, sourceFW symbol.FirmwareFile,
+	baseRaw []byte,
+	description string,
+) (*TuningPatch, error) {
+	if baseFW == nil || sourceFW == nil {
+		return nil, fmt.Errorf("both base and source binaries are required")
+	}
+	if len(baseRaw) == 0 {
+		if raw, ok := baseFW.(interface{ Bytes() []byte }); ok {
+			baseRaw = raw.Bytes()
+		}
+	}
+
+	syms := slices.Clone(baseFW.Symbols())
+	sort.Slice(syms, func(i, j int) bool {
+		return strings.ToLower(syms[i].Name) < strings.ToLower(syms[j].Name)
+	})
+
+	changes := make([]PatchChange, 0)
+	for _, baseSym := range syms {
+		if baseSym.Length == 0 || len(baseSym.Bytes()) != int(baseSym.Length) {
+			continue
+		}
+		srcSym := sourceFW.GetByName(baseSym.Name)
+		if srcSym == nil || srcSym.Length != baseSym.Length || len(srcSym.Bytes()) != int(srcSym.Length) {
+			continue
+		}
+		if bytes.Equal(baseSym.Bytes(), srcSym.Bytes()) {
+			continue
+		}
+
+		baseVals := baseSym.Float64s()
+		srcVals := srcSym.Float64s()
+		if len(srcVals) == 0 || len(srcVals) != len(baseVals) {
+			continue
+		}
+		rows, cols, _, _ := symbolDimensions(ecuType, sourceFW, srcSym)
+		if rows*cols != len(srcVals) {
+			rows, cols = 1, len(srcVals)
+		}
+
+		changedCells := 0
+		for i := range srcVals {
+			if math.Abs(srcVals[i]-baseVals[i]) > 1e-9 {
+				changedCells++
+			}
+		}
+
+		var jsonVals any
+		if rows > 1 && cols > 1 {
+			grid := make([][]float64, rows)
+			for r := 0; r < rows; r++ {
+				row := make([]float64, cols)
+				copy(row, srcVals[r*cols:(r+1)*cols])
+				grid[r] = row
+			}
+			jsonVals = grid
+		} else {
+			jsonVals = srcVals
+		}
+		rawVals, err := json.Marshal(jsonVals)
+		if err != nil {
+			return nil, fmt.Errorf("marshal %s: %w", srcSym.Name, err)
+		}
+
+		changes = append(changes, PatchChange{
+			Symbol:         srcSym.Name,
+			Reason:         fmt.Sprintf("Changed in binary compare (%d/%d cells)", changedCells, len(srcVals)),
+			Values:         rawVals,
+			TxloggerString: SerializeTxloggerString(srcVals, cols, rows),
+		})
+	}
+
+	if len(changes) == 0 {
+		return nil, fmt.Errorf("no differing symbols with matching dimensions found")
+	}
+
+	return &TuningPatch{
+		TargetBinSHA256: SHA256Hex(baseRaw),
+		Description:     description,
+		Changes:         changes,
+	}, nil
 }
 
 // ReadTuningPatch reads and decodes a TuningPatch JSON file from path. It also

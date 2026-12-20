@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -15,6 +17,7 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	symbol "github.com/roffe/ecusymbol"
+	"github.com/roffe/txlogger/pkg/tuningpack"
 	"github.com/roffe/txlogger/pkg/widgets"
 	"github.com/roffe/txlogger/pkg/widgets/mapviewer"
 	"github.com/roffe/txlogger/pkg/widgets/multiwindow"
@@ -50,11 +53,11 @@ func (mw *MainWindow) openSymbolCompare() {
 			mw.Error(fmt.Errorf("ECU type mismatch: current is %s, %s is %s", typ, filename, otherEcu))
 			return
 		}
-		mw.showSymbolCompare(typ, filename, other)
+		mw.showSymbolCompare(typ, filename, data, other)
 	}, "Binary file", "bin")
 }
 
-func (mw *MainWindow) showSymbolCompare(typ symbol.ECUType, otherName string, other symbol.FirmwareFile) {
+func (mw *MainWindow) showSymbolCompare(typ symbol.ECUType, otherName string, otherRaw []byte, other symbol.FirmwareFile) {
 	var diffs []symbolcompare.Item
 	for _, s := range mw.fw.Symbols() {
 		o := other.GetByName(s.Name)
@@ -131,7 +134,63 @@ func (mw *MainWindow) showSymbolCompare(typ symbol.ECUType, otherName string, ot
 			mapTabs.Select(ti)
 		},
 	})
-	split := container.NewHSplit(cmp, mapTabs)
+	exportPatchBtn := widget.NewButtonWithIcon("Export Patch (Changed Only)...", theme.DocumentSaveIcon(), func() {
+		curName := filepath.Base(mw.filename)
+		if curName == "" || curName == "." {
+			curName = "Current"
+		}
+		optCurOverOther := fmt.Sprintf("Use values from %s (Current) to patch %s (Other)", curName, otherName)
+		optOtherOverCur := fmt.Sprintf("Use values from %s (Other) to patch %s (Current)", otherName, curName)
+		dirRadio := widget.NewRadioGroup([]string{optCurOverOther, optOtherOverCur}, nil)
+		dirRadio.SetSelected(optCurOverOther)
+
+		d := dialog.NewCustomConfirm("Export Diff Patch (JSON)", "Export...", "Cancel",
+			container.NewVBox(
+				widget.NewLabel(fmt.Sprintf("%d differing symbols detected. Choose patch direction:", len(diffs))),
+				dirRadio,
+			),
+			func(ok bool) {
+				if !ok {
+					return
+				}
+				var baseFW, srcFW symbol.FirmwareFile
+				var baseRaw []byte
+				var desc string
+				if dirRadio.Selected == optOtherOverCur {
+					baseFW, srcFW = mw.fw, other
+					if mw.filename != "" {
+						baseRaw, _ = os.ReadFile(mw.filename)
+					}
+					desc = fmt.Sprintf("Diff patch: %s -> %s", otherName, curName)
+				} else {
+					baseFW, srcFW = other, mw.fw
+					baseRaw = otherRaw
+					desc = fmt.Sprintf("Diff patch: %s -> %s", curName, otherName)
+				}
+				patch, err := tuningpack.BuildDiffPatch(typ, baseFW, srcFW, baseRaw, desc)
+				if err != nil {
+					mw.Error(err)
+					return
+				}
+				stem := strings.TrimSuffix(curName, filepath.Ext(curName))
+				defaultName := fmt.Sprintf("patch_%s_diff.json", stem)
+				widgets.SaveFile(func(dst string) {
+					if err := tuningpack.WriteTuningPatch(dst, patch); err != nil {
+						mw.Error(err)
+						return
+					}
+					mw.Log(fmt.Sprintf("Exported diff patch with %d changed symbol(s) to %s", len(patch.Changes), dst))
+					dialog.ShowInformation("Patch Exported",
+						fmt.Sprintf("Exported %d changed symbol(s) to:\n%s", len(patch.Changes), dst), mw)
+				}, "Tuning Patch JSON", "json", defaultName)
+			}, mw)
+		d.Resize(fyne.NewSize(560, 200))
+		d.Show()
+	})
+	exportPatchBtn.Importance = widget.HighImportance
+
+	leftPane := container.NewBorder(nil, exportPatchBtn, nil, nil, cmp)
+	split := container.NewHSplit(leftPane, mapTabs)
 	split.Offset = 0.3
 	inner := multiwindow.NewInnerWindowWithIcon("Compare with "+otherName, split, theme.SearchReplaceIcon())
 	mw.wm.Add(inner)

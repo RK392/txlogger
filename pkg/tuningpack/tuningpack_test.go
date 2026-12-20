@@ -354,3 +354,42 @@ func TestImportEditedSnapshotTxloggerStringOnly(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildDiffPatchChangedSymbolsOnly verifies that comparing two binaries
+// exports a TuningPatch containing ONLY symbols whose data differs, and that
+// the exported patch validates and applies cleanly back onto the base binary.
+func TestBuildDiffPatchChangedSymbolsOnly(t *testing.T) {
+	baseFW := newFakeT7FW()
+	tunedFW := newFakeT7FW()
+
+	// Modify only BFuelCal.Map and InjCorrCal.InjectorConst in tunedFW
+	bf := tunedFW.GetByName("BFuelCal.Map")
+	_ = bf.SetData(bf.EncodeFloat64s([]float64{1.00, 1.08, 1.10, 1.20}))
+	ic := tunedFW.GetByName("InjCorrCal.InjectorConst")
+	_ = ic.SetData(ic.EncodeFloat64s([]float64{315}))
+
+	patch, err := BuildDiffPatch(symbol.ECU_T7, baseFW, tunedFW, baseFW.Bytes(), "tuned over stock")
+	if err != nil {
+		t.Fatalf("BuildDiffPatch: %v", err)
+	}
+	if patch.TargetBinSHA256 != SHA256Hex(baseFW.Bytes()) {
+		t.Errorf("TargetBinSHA256 mismatch")
+	}
+	if len(patch.Changes) != 2 {
+		t.Fatalf("got %d changes, want 2 (only changed symbols): %+v", len(patch.Changes), patch.Changes)
+	}
+
+	patchPath := filepath.Join(t.TempDir(), "diff_patch.json")
+	if err := WriteTuningPatch(patchPath, patch); err != nil {
+		t.Fatalf("WriteTuningPatch: %v", err)
+	}
+
+	readBack, err := ReadTuningPatch(patchPath)
+	if err != nil {
+		t.Fatalf("ReadTuningPatch: %v", err)
+	}
+	val := ValidatePatch(symbol.ECU_T7, baseFW, baseFW.Bytes(), readBack)
+	if val.SHA256Mismatch || len(val.Errors) > 0 || len(val.Changes) != 2 {
+		t.Fatalf("ValidatePatch failed: mismatch=%v errors=%v changes=%d", val.SHA256Mismatch, val.Errors, len(val.Changes))
+	}
+}
