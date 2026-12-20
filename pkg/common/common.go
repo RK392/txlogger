@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -63,67 +64,85 @@ func ListFilesInPathByExtension(path, ext string) ([]string, error) {
 	return files, nil
 }
 
-func GetLogPath() (string, error) {
+var (
+	settingsDirMu sync.RWMutex
+	settingsDir   string
+)
+
+// SetSettingsDir sets a custom root directory for txlogger data and settings,
+// replacing the default <home>/txlogger. Passing an empty string resets it
+// back to the default.
+func SetSettingsDir(dir string) {
+	settingsDirMu.Lock()
+	settingsDir = strings.TrimSpace(dir)
+	settingsDirMu.Unlock()
+}
+
+// GetCustomSettingsDir returns the configured custom settings directory, or an
+// empty string when the default <home>/txlogger location is in use.
+func GetCustomSettingsDir() string {
+	settingsDirMu.RLock()
+	dir := settingsDir
+	settingsDirMu.RUnlock()
+	if dir != "" {
+		return filepath.Clean(dir)
+	}
+	return ""
+}
+
+// DefaultSettingsDir returns the default txlogger settings folder (<home>/txlogger).
+func DefaultSettingsDir() (string, error) {
 	dir, err := GetUserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	logPath := GetComponentPath(dir, "logs")
-	return logPath, createDirIfNotExists(logPath)
+	return filepath.Join(dir, "txlogger"), nil
+}
+
+// GetSettingsDir returns the active settings folder: the custom directory set
+// via SetSettingsDir, or the default <home>/txlogger when none is set.
+func GetSettingsDir() (string, error) {
+	if dir := GetCustomSettingsDir(); dir != "" {
+		return dir, nil
+	}
+	return DefaultSettingsDir()
+}
+
+func getComponentDir(typ string) (string, error) {
+	dir, err := GetSettingsDir()
+	if err != nil {
+		return "", err
+	}
+	p := filepath.Join(dir, typ)
+	return p, createDirIfNotExists(p)
+}
+
+func GetLogPath() (string, error) {
+	return getComponentDir("logs")
 }
 
 func GetADScannerPath() (string, error) {
-	dir, err := GetUserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	adScannerPath := GetComponentPath(dir, "adscanner")
-	return adScannerPath, createDirIfNotExists(adScannerPath)
+	return getComponentDir("adscanner")
 }
 
 func GetLayoutPath() (string, error) {
-	dir, err := GetUserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	layoutPath := GetComponentPath(dir, "layouts")
-	return layoutPath, createDirIfNotExists(layoutPath)
+	return getComponentDir("layouts")
 }
 
 func GetDashboardPath() (string, error) {
-	dir, err := GetUserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	dashboardPath := GetComponentPath(dir, "dashboards")
-	return dashboardPath, createDirIfNotExists(dashboardPath)
+	return getComponentDir("dashboards")
 }
 
 func GetMatrixBuilderPath() (string, error) {
-	dir, err := GetUserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	matrixBuilderPath := GetComponentPath(dir, "matrixbuilder")
-	return matrixBuilderPath, createDirIfNotExists(matrixBuilderPath)
+	return getComponentDir("matrixbuilder")
 }
 
 func GetScriptsPath() (string, error) {
-	dir, err := GetUserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	scriptsPath := GetComponentPath(dir, "scripts")
-	return scriptsPath, createDirIfNotExists(scriptsPath)
+	return getComponentDir("scripts")
 }
 
 func GetBinPath() (string, error) {
-	dir, err := GetUserHomeDir()
-	if err != nil {
-		return "", err
-	}
-	binPath := GetComponentPath(dir, "bins")
-	return binPath, createDirIfNotExists(binPath)
+	return getComponentDir("bins")
 }
 
 func GetComponentPath(base, typ string) string {
@@ -138,13 +157,13 @@ func GetUserHomeDir() (string, error) {
 	return dir, nil
 }
 
-// CreatetxloggerDirs creates the txlogger home tree, with a scripts dir per ECU.
+// CreatetxloggerDirs creates the txlogger directory tree under the configured
+// settings folder, with a scripts dir per ECU.
 func CreatetxloggerDirs(ecus []string) error {
-	homeDir, err := os.UserHomeDir()
+	path, err := GetSettingsDir()
 	if err != nil {
-		return fmt.Errorf("could not determine user home directory: %w", err)
+		return err
 	}
-	path := filepath.Join(homeDir, "txlogger")
 
 	logs := filepath.Join(path, "logs")
 	layouts := filepath.Join(path, "layouts")

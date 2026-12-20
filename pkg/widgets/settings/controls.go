@@ -3,6 +3,7 @@ package settings
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -12,7 +13,9 @@ import (
 	"fyne.io/fyne/v2/widget"
 	"github.com/roffe/txlogger/pkg/colors"
 	"github.com/roffe/txlogger/pkg/common"
+	"github.com/roffe/txlogger/pkg/debug"
 	"github.com/roffe/txlogger/pkg/ebus"
+	"github.com/roffe/txlogger/pkg/ecu"
 	"github.com/roffe/txlogger/pkg/ollama"
 	"github.com/roffe/txlogger/pkg/wbl/aem"
 	"github.com/roffe/txlogger/pkg/wbl/ecumaster"
@@ -253,11 +256,57 @@ func (sw *Widget) newAIControls() {
 	})
 }
 
+// applySettingsDir persists and activates a new settings folder (an empty dir
+// resets to the default <home>/txlogger), ensures its directory tree exists,
+// reopens the debug log there, and keeps dependent UI labels in sync.
+func (sw *Widget) applySettingsDir(dir string) {
+	oldDefaultLogPath, _ := common.GetLogPath()
+
+	dir = strings.TrimSpace(dir)
+	if dir != "" {
+		dir = filepath.Clean(dir)
+	}
+	prefSettingsDir.set(dir)
+	common.SetSettingsDir(dir)
+
+	if err := common.CreatetxloggerDirs(ecu.ProfileNames()); err != nil {
+		fyne.LogError("Could not create txlogger directories", err)
+	}
+	debug.Reopen()
+
+	activeDir, err := common.GetSettingsDir()
+	if err != nil {
+		fyne.LogError("Could not get settings folder", err)
+	}
+	sw.settingsDir.SetText(activeDir)
+
+	curLogPref := prefLogPath.get()
+	if curLogPref == "" || curLogPref == oldDefaultLogPath {
+		if newLogPath, err := common.GetLogPath(); err == nil {
+			sw.logPath.SetText(newLogPath)
+			if curLogPref != "" {
+				prefLogPath.set("")
+			}
+		} else {
+			fyne.LogError("Could not get log path", err)
+		}
+	}
+}
+
 // --- preference hydration --------------------------------------------------
 
 // loadPreferences pushes persisted values into the controls once every widget
 // has been constructed.
 func (sw *Widget) loadPreferences() {
+	if dir := prefSettingsDir.get(); dir != "" {
+		common.SetSettingsDir(dir)
+	}
+	settingsDir, err := common.GetSettingsDir()
+	if err != nil {
+		fyne.LogError("Could not get settings folder", err)
+	}
+	sw.settingsDir.SetText(settingsDir)
+
 	sw.freqSlider.SetValue(float64(prefFreq.get()))
 	sw.autoLoad.SetChecked(prefAutoLoad.get())
 	sw.autoSave.SetChecked(prefAutoSave.get())
@@ -272,11 +321,7 @@ func (sw *Widget) loadPreferences() {
 	}
 	sw.logFormat.SetSelected(logFormat)
 
-	logPath, err := common.GetLogPath()
-	if err != nil {
-		fyne.LogError("Could not get log path", err)
-	}
-	sw.logPath.SetText(prefLogPath.getOr(logPath))
+	sw.logPath.SetText(sw.GetLogPath())
 
 	if prefWblSource.get() == "CombiAdapter" { // removed source, would abort logging with "unknown WBL type"
 		prefWblSource.set("None")

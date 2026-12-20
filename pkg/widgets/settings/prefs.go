@@ -12,10 +12,11 @@ func prefs() fyne.Preferences {
 	return fyne.CurrentApp().Preferences()
 }
 
-// Exported preference keys read directly by other packages (flash settings).
+// Exported preference keys read directly by other packages.
 const (
-	PrefsNvdm = "nvdm"
-	PrefsBoot = "boot"
+	PrefsNvdm        = "nvdm"
+	PrefsBoot        = "boot"
+	PrefsSettingsDir = "settingsDir"
 )
 
 // --- typed preference descriptors ------------------------------------------
@@ -80,6 +81,7 @@ var (
 	prefMeshView              = boolPref{"liveMeshView", true}
 	prefRealtimeBars          = boolPref{"realtimeBars", true}
 	prefColorBlindMode        = stringPref{"colorBlindMode", "Normal"}
+	prefSettingsDir           = stringPref{PrefsSettingsDir, ""}
 
 	// Set from the about window easter egg, gates preview-only settings.
 	prefPreviewFeatures = boolPref{"enable_preview_features1337", false}

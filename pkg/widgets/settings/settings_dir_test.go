@@ -1,0 +1,77 @@
+package settings
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"fyne.io/fyne/v2/test"
+	"github.com/roffe/txlogger/pkg/common"
+	"github.com/roffe/txlogger/pkg/debug"
+)
+
+func TestSettingsDirChangeAndReset(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Cleanup(func() {
+		common.SetSettingsDir("")
+		debug.Close()
+	})
+
+	a := test.NewApp()
+	sw := New(&Config{
+		Logger:          func(string) {},
+		SelectedEcuFunc: func() string { return "T7" },
+	})
+	test.NewWindow(sw)
+
+	wantDefault := filepath.Join(home, "txlogger")
+	if got := sw.GetSettingsDir(); got != wantDefault {
+		t.Fatalf("initial GetSettingsDir() = %q, want %q", got, wantDefault)
+	}
+	if sw.settingsDir.Text != wantDefault {
+		t.Fatalf("initial settingsDir label = %q, want %q", sw.settingsDir.Text, wantDefault)
+	}
+
+	// Switch to a custom settings folder (e.g. OneDrive\Documents\txlogger).
+	custom := filepath.Join(t.TempDir(), "OneDrive", "Documents", "txlogger")
+	sw.applySettingsDir(custom)
+
+	if got := a.Preferences().String(PrefsSettingsDir); got != custom {
+		t.Fatalf("preference %q = %q, want %q", PrefsSettingsDir, got, custom)
+	}
+	if got := sw.GetSettingsDir(); got != custom {
+		t.Fatalf("GetSettingsDir() = %q, want %q", got, custom)
+	}
+	if sw.settingsDir.Text != custom {
+		t.Fatalf("settingsDir label = %q, want %q", sw.settingsDir.Text, custom)
+	}
+	wantCustomLogs := filepath.Join(custom, "logs")
+	if sw.logPath.Text != wantCustomLogs {
+		t.Fatalf("logPath label = %q, want %q", sw.logPath.Text, wantCustomLogs)
+	}
+	if fi, err := os.Stat(filepath.Join(custom, "layouts")); err != nil || !fi.IsDir() {
+		t.Fatalf("layouts subdir not created under %q: %v", custom, err)
+	}
+
+	// A custom log folder override is preserved when changing settings folder.
+	customLogs := filepath.Join(t.TempDir(), "my-logs")
+	prefLogPath.set(customLogs)
+	sw.logPath.SetText(customLogs)
+
+	// Resetting settings folder restores the default while keeping the custom log folder.
+	sw.applySettingsDir("")
+	if got := a.Preferences().String(PrefsSettingsDir); got != "" {
+		t.Fatalf("preference after reset = %q, want empty", got)
+	}
+	if got := sw.GetSettingsDir(); got != wantDefault {
+		t.Fatalf("GetSettingsDir() after reset = %q, want %q", got, wantDefault)
+	}
+	if sw.settingsDir.Text != wantDefault {
+		t.Fatalf("settingsDir label after reset = %q, want %q", sw.settingsDir.Text, wantDefault)
+	}
+	if sw.logPath.Text != customLogs {
+		t.Fatalf("custom logPath = %q, want %q preserved", sw.logPath.Text, customLogs)
+	}
+}

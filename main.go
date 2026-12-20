@@ -26,6 +26,7 @@ import (
 	"github.com/roffe/txlogger/pkg/theme"
 	"github.com/roffe/txlogger/pkg/tuningpack"
 	"github.com/roffe/txlogger/pkg/widgets"
+	"github.com/roffe/txlogger/pkg/widgets/settings"
 	"github.com/roffe/txlogger/pkg/windows"
 	symbol "github.com/roffe/ecusymbol"
 	"time"
@@ -154,22 +155,13 @@ func main() {
 	}
 
 	InitConsole()
-	// create txlogger dir in user home for debug log and such
-	if err := common.CreatetxloggerDirs(ecu.ProfileNames()); err != nil {
-		log.Printf("error creating txlogger dir in user home: %v", err)
-	}
 
 	// change working directory if requested
 	if workDirectory != "" {
-		debug.Log("changing working directory to " + workDirectory)
 		if err := os.Chdir(workDirectory); err != nil {
-			debug.Log(fmt.Sprintf("failed to change working directory to %s: %v", workDirectory, err))
+			log.Printf("failed to change working directory to %s: %v", workDirectory, err)
 		}
 	}
-
-	// startpprof()
-	defer debug.Close()
-	defer debug.Log("txlogger exit")
 
 	// if another instance is running, just show its window and exit
 	if ipc.IsRunning() && !allowMultipleInstances {
@@ -178,6 +170,19 @@ func main() {
 
 	// create app
 	tx := app.NewWithID("com.roffe.txlogger")
+
+	// apply custom settings folder preference before creating directories or opening logs
+	if dir := tx.Preferences().String(settings.PrefsSettingsDir); dir != "" {
+		common.SetSettingsDir(dir)
+	}
+	if err := common.CreatetxloggerDirs(ecu.ProfileNames()); err != nil {
+		log.Printf("error creating txlogger dirs: %v", err)
+	}
+	debug.Reopen()
+
+	// startpprof()
+	defer debug.Close()
+	defer debug.Log("txlogger exit")
 	th, err := theme.Load()
 	if err != nil {
 		debug.Log("theme.json: " + err.Error())

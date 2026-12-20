@@ -43,6 +43,7 @@ type Widget struct {
 	realtimeBars          *widget.Check
 	logFormat             *widget.Select
 	logPath               *widget.Label
+	settingsDir           *widget.Label
 	useMPH                *widget.Check
 	colorBlindMode        *widget.Select
 
@@ -117,6 +118,8 @@ func (sw *Widget) CreateRenderer() fyne.WidgetRenderer {
 	sw.cursorFollowCrosshair = checkBox("Cursor follows crosshair in MapViewer (one hand mapping)", prefCursorFollowCrosshair)
 	sw.meshView = checkBox("3D Mesh on map viewing", prefMeshView)
 	sw.realtimeBars = checkBoxTopic("Value bars in symbol list (uncheck if you have a slow pc)", prefRealtimeBars, ebus.TOPIC_REALTIMEBARS)
+	sw.settingsDir = widget.NewLabel("")
+	sw.settingsDir.Truncation = fyne.TextTruncateEllipsis
 
 	// Logging
 	sw.logFormat = sw.newLogFormat()

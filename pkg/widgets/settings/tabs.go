@@ -35,6 +35,17 @@ func tab(title string, icon fyne.Resource, cards ...fyne.CanvasObject) *containe
 }
 
 func (sw *Widget) generalTab() *container.TabItem {
+	settingsFolderButtons := container.NewGridWithColumns(2,
+		widget.NewButtonWithIcon("Reset", theme.ContentClearIcon(), func() {
+			sw.applySettingsDir("")
+		}),
+		widget.NewButtonWithIcon("Browse", theme.FileIcon(), func() {
+			widgets.SelectFolderWithTitle("Select settings folder", func(dir string) {
+				sw.applySettingsDir(dir)
+			})
+		}),
+	)
+
 	return tab("General", theme.SettingsIcon(),
 		section("ECU connection",
 			leftIcon(theme.InfoIcon(), sw.autoLoad),
@@ -47,6 +58,9 @@ func (sw *Widget) generalTab() *container.TabItem {
 		),
 		section("Appearance",
 			leftLabeled("Color blind mode", sw.colorBlindMode),
+		),
+		section("Storage",
+			container.NewBorder(nil, settingsFolderButtons, widget.NewLabel("Settings folder"), nil, sw.settingsDir),
 		),
 		section("Working directory",
 			sw.workDir,
@@ -103,12 +117,12 @@ func (sw *Widget) canTab() *container.TabItem {
 func (sw *Widget) loggingTab() *container.TabItem {
 	logFolderButtons := container.NewGridWithColumns(2,
 		widget.NewButtonWithIcon("Reset", theme.ContentClearIcon(), func() {
+			prefLogPath.set("")
 			logPath, err := common.GetLogPath()
 			if err != nil {
 				fyne.LogError("Could not get log path", err)
 			}
 			sw.logPath.SetText(logPath)
-			prefLogPath.set(logPath)
 		}),
 		widget.NewButtonWithIcon("Browse", theme.FileIcon(), func() {
 			widgets.SelectFolder(func(dir string) {

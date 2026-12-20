@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/roffe/txlogger/pkg/common"
 )
 
 // useHome points the home directory at a temp dir, optionally creating the
@@ -264,5 +266,31 @@ func TestLogReportsHomeDirError(t *testing.T) {
 	got := out.String()
 	if strings.Contains(got, "%w") || !strings.Contains(got, "error getting user home dir: $HOME is not defined") {
 		t.Fatalf("standard log output = %q", got)
+	}
+}
+
+// Reopen switches txlogger.log to the configured custom settings directory.
+func TestReopenSwitchesToCustomSettingsDir(t *testing.T) {
+	defaultPath := useHome(t, true)
+	t.Cleanup(func() { common.SetSettingsDir("") })
+
+	Log("in default")
+
+	customDir := filepath.Join(t.TempDir(), "custom-txlogger")
+	if err := os.MkdirAll(customDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	common.SetSettingsDir(customDir)
+	Reopen()
+
+	Log("in custom")
+
+	defaultLines := readLines(t, defaultPath)
+	if len(defaultLines) != 1 || !strings.HasSuffix(defaultLines[0], " in default") {
+		t.Fatalf("default log = %q, want only the first message", defaultLines)
+	}
+	customLines := readLines(t, filepath.Join(customDir, "txlogger.log"))
+	if len(customLines) != 1 || !strings.HasSuffix(customLines[0], " in custom") {
+		t.Fatalf("custom log = %q, want only the second message", customLines)
 	}
 }

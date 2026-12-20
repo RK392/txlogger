@@ -8,24 +8,52 @@ import (
 	"runtime"
 	"sync"
 	"time"
+
+	"github.com/roffe/txlogger/pkg/common"
 )
 
 var (
+	mu       sync.Mutex
 	initOnce sync.Once
 	fh       *os.File
 )
 
-func start() {
-	dir, err := os.UserHomeDir()
-	if err != nil {
-		log.Printf("error getting user home dir: %v", err)
-	} else {
-		dir = filepath.Join(dir, "txlogger")
+func openFile() {
+	dir := common.GetCustomSettingsDir()
+	if dir == "" {
+		var err error
+		dir, err = os.UserHomeDir()
+		if err != nil {
+			log.Printf("error getting user home dir: %v", err)
+		} else {
+			dir = filepath.Join(dir, "txlogger")
+		}
 	}
+	var err error
 	fh, err = os.OpenFile(filepath.Join(dir, "txlogger.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		log.Printf("error opening file: %v", err)
 	}
+}
+
+func start() {
+	mu.Lock()
+	defer mu.Unlock()
+	openFile()
+}
+
+// Reopen closes the current debug log file (if open) and opens txlogger.log
+// in the currently configured settings folder.
+func Reopen() {
+	mu.Lock()
+	defer mu.Unlock()
+	if fh != nil {
+		fh.Sync()
+		fh.Close()
+		fh = nil
+	}
+	initOnce.Do(func() {})
+	openFile()
 }
 
 func Log(msg string) {
@@ -53,15 +81,24 @@ func LogDepth(depth int, msg string) {
 }
 
 func LogRaw(msg string) {
-	if fh == nil {
+	mu.Lock()
+	f := fh
+	if f == nil {
+		mu.Unlock()
 		log.Println("debug file not open")
 		return
 	}
-	fh.WriteString(msg + "\n")
+	f.WriteString(msg + "\n")
+	mu.Unlock()
 	fmt.Println(msg)
 }
 
 func Close() {
-	fh.Sync()
-	fh.Close()
+	mu.Lock()
+	defer mu.Unlock()
+	if fh != nil {
+		fh.Sync()
+		fh.Close()
+		fh = nil
+	}
 }

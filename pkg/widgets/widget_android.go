@@ -61,6 +61,10 @@ func SaveFile(callback func(str string), desc, ext, name string) {
 }
 
 func SelectFolder(callback func(str string)) {
+	SelectFolderWithTitle("Select log folder", callback)
+}
+
+func SelectFolderWithTitle(_ string, callback func(str string)) {
 	dialog.ShowError(errors.New("selecting folders is not supported on Android yet"), mainWindow())
 }
 

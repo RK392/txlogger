@@ -58,8 +58,12 @@ func pick(op string, o browse.Options) ([]string, bool) {
 }
 
 func SelectFolder(callback func(str string)) {
+	SelectFolderWithTitle("Select log folder", callback)
+}
+
+func SelectFolderWithTitle(title string, callback func(str string)) {
 	go func() {
-		paths, ok := pick(opFolder, browse.Options{Title: "Select log folder"})
+		paths, ok := pick(opFolder, browse.Options{Title: title})
 		if !ok {
 			return
 		}

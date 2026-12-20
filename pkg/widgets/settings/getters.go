@@ -32,6 +32,14 @@ func (sw *Widget) GetColorBlindMode() colors.ColorBlindMode {
 	return colors.StringToColorBlindMode(prefColorBlindMode.get())
 }
 
+func (sw *Widget) GetSettingsDir() string {
+	p, err := common.GetSettingsDir()
+	if err != nil {
+		log.Println("GetSettingsDir: ", err)
+	}
+	return p
+}
+
 // Graphics
 func (sw *Widget) GetPlotterRenderer() plotter.PlotBackend {
 	return plotter.PlotBackend(prefPlotterRenderer.get())

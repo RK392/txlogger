@@ -217,6 +217,44 @@ func TestCreatetxloggerDirs(t *testing.T) {
 	}
 }
 
+// SetSettingsDir redirects GetSettingsDir, every component path getter, and
+// CreatetxloggerDirs to the custom folder; clearing it restores <home>/txlogger.
+func TestCustomSettingsDir(t *testing.T) {
+	home := setHome(t)
+	custom := filepath.Join(t.TempDir(), "OneDrive", "Documents", "txlogger")
+	t.Cleanup(func() { SetSettingsDir("") })
+
+	SetSettingsDir(custom)
+	if got := GetCustomSettingsDir(); got != custom {
+		t.Fatalf("GetCustomSettingsDir() = %q, want %q", got, custom)
+	}
+	if got, err := GetSettingsDir(); err != nil || got != custom {
+		t.Fatalf("GetSettingsDir() = %q, %v; want %q", got, err, custom)
+	}
+	if err := CreatetxloggerDirs([]string{"T7"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, g := range pathGetters {
+		want := filepath.Join(custom, g.sub)
+		got, err := g.fn()
+		if err != nil {
+			t.Fatalf("%s: %v", g.name, err)
+		}
+		if got != want {
+			t.Errorf("%s = %q, want %q", g.name, got, want)
+		}
+		if fi, err := os.Stat(got); err != nil || !fi.IsDir() {
+			t.Errorf("%s did not create directory %q: %v", g.name, got, err)
+		}
+	}
+
+	SetSettingsDir("")
+	wantDefault := filepath.Join(home, "txlogger")
+	if got, err := GetSettingsDir(); err != nil || got != wantDefault {
+		t.Fatalf("after reset: GetSettingsDir() = %q, %v; want %q", got, err, wantDefault)
+	}
+}
+
 // ParseFixedPrec recognises exactly "%.<digits>f" and returns the precision,
 // or -1 for any other format.
 func TestParseFixedPrec(t *testing.T) {
