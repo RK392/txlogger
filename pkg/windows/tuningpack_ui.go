@@ -18,8 +18,8 @@ import (
 	"github.com/roffe/txlogger/pkg/widgets"
 )
 
-// exportBinSnapshotDialog lets the user choose a filter preset and export a
-// JSON snapshot of all accessible calibration maps in the loaded .bin.
+// exportBinSnapshotDialog lets the user choose a filter preset (or pick
+// specific symbols from a searchable checklist) and export a JSON snapshot.
 func (mw *MainWindow) exportBinSnapshotDialog() {
 	if mw.fw == nil {
 		mw.Error(fmt.Errorf("no binary loaded"))
@@ -27,29 +27,139 @@ func (mw *MainWindow) exportBinSnapshotDialog() {
 	}
 
 	const (
-		optCore = "Core Tuning Maps (BFuelCal, InjCorrCal, Ign*, BoostCal, TorqueCal, ...)"
-		optAll  = "All Calibration Symbols"
+		optCore     = "Core Tuning Maps (BFuelCal, InjCorrCal, Ign*, BoostCal, TorqueCal, ...)"
+		optAll      = "All Calibration Symbols"
+		optSelected = "Select Specific Symbols..."
 	)
-	radio := widget.NewRadioGroup([]string{optCore, optAll}, nil)
+
+	allSymbols := tuningpack.AccessibleCalibrationSymbols(mw.fw)
+	selected := make(map[string]bool, len(allSymbols))
+	for _, name := range allSymbols {
+		if tuningpack.IsCoreTuningSymbol(name) {
+			selected[name] = true
+		}
+	}
+	filtered := append([]string(nil), allSymbols...)
+
+	countLbl := widget.NewLabel("")
+	updateCount := func() {
+		n := 0
+		for _, on := range selected {
+			if on {
+				n++
+			}
+		}
+		countLbl.SetText(fmt.Sprintf("%d / %d selected", n, len(allSymbols)))
+	}
+	updateCount()
+
+	var symList *widget.List
+	symList = widget.NewList(
+		func() int { return len(filtered) },
+		func() fyne.CanvasObject { return widget.NewCheck("", nil) },
+		func(i widget.ListItemID, o fyne.CanvasObject) {
+			if i < 0 || i >= len(filtered) {
+				return
+			}
+			name := filtered[i]
+			chk := o.(*widget.Check)
+			chk.OnChanged = nil
+			chk.Text = name
+			chk.SetChecked(selected[name])
+			chk.OnChanged = func(on bool) {
+				selected[name] = on
+				updateCount()
+			}
+			chk.Refresh()
+		},
+	)
+
+	searchEntry := widget.NewEntry()
+	searchEntry.SetPlaceHolder("Filter symbols...")
+	searchEntry.OnChanged = func(q string) {
+		q = strings.ToLower(strings.TrimSpace(q))
+		filtered = filtered[:0]
+		for _, name := range allSymbols {
+			if q == "" || strings.Contains(strings.ToLower(name), q) {
+				filtered = append(filtered, name)
+			}
+		}
+		symList.Refresh()
+		symList.ScrollToTop()
+	}
+
+	selCoreBtn := widget.NewButton("Select Core", func() {
+		clear(selected)
+		for _, name := range allSymbols {
+			if tuningpack.IsCoreTuningSymbol(name) {
+				selected[name] = true
+			}
+		}
+		updateCount()
+		symList.Refresh()
+	})
+	selAllBtn := widget.NewButton("Select Visible", func() {
+		for _, name := range filtered {
+			selected[name] = true
+		}
+		updateCount()
+		symList.Refresh()
+	})
+	clearBtn := widget.NewButton("Clear All", func() {
+		clear(selected)
+		updateCount()
+		symList.Refresh()
+	})
+
+	pickerBox := container.NewBorder(
+		container.NewVBox(
+			searchEntry,
+			container.NewHBox(selCoreBtn, selAllBtn, clearBtn, countLbl),
+		),
+		nil, nil, nil,
+		symList,
+	)
+	pickerBox.Hide()
+
+	radio := widget.NewRadioGroup([]string{optCore, optAll, optSelected}, func(s string) {
+		if s == optSelected {
+			pickerBox.Show()
+		} else {
+			pickerBox.Hide()
+		}
+	})
 	radio.SetSelected(optCore)
 
-	info := widget.NewLabel(fmt.Sprintf("Loaded binary: %s", filepath.Base(mw.filename)))
-	content := container.NewVBox(info, widget.NewSeparator(), radio)
+	info := widget.NewLabel(fmt.Sprintf("Loaded binary: %s (%d calibration symbols)", filepath.Base(mw.filename), len(allSymbols)))
+	top := container.NewVBox(info, widget.NewSeparator(), radio)
+	content := container.NewBorder(top, nil, nil, nil, pickerBox)
 
 	d := dialog.NewCustomConfirm("Export Bin Snapshot (JSON)", "Export...", "Cancel", content, func(ok bool) {
 		if !ok {
 			return
-		}
-		filter := tuningpack.FilterCoreTuningMaps
-		if radio.Selected == optAll {
-			filter = tuningpack.FilterAllCalibration
 		}
 		var rawBin []byte
 		if mw.filename != "" {
 			rawBin, _ = os.ReadFile(mw.filename)
 		}
 		ecuType := symbol.ECUTypeFromString(mw.selects.ecuSelect.Selected)
-		snap, err := tuningpack.ExportBinSnapshot(ecuType, mw.fw, mw.filename, rawBin, filter)
+
+		var snap *tuningpack.BinSnapshot
+		var err error
+		switch radio.Selected {
+		case optAll:
+			snap, err = tuningpack.ExportBinSnapshot(ecuType, mw.fw, mw.filename, rawBin, tuningpack.FilterAllCalibration)
+		case optSelected:
+			var chosen []string
+			for _, name := range allSymbols {
+				if selected[name] {
+					chosen = append(chosen, name)
+				}
+			}
+			snap, err = tuningpack.ExportBinSnapshotSelected(ecuType, mw.fw, mw.filename, rawBin, chosen)
+		default:
+			snap, err = tuningpack.ExportBinSnapshot(ecuType, mw.fw, mw.filename, rawBin, tuningpack.FilterCoreTuningMaps)
+		}
 		if err != nil {
 			mw.Error(err)
 			return
@@ -69,7 +179,7 @@ func (mw *MainWindow) exportBinSnapshotDialog() {
 				fmt.Sprintf("Exported %d calibration symbols to:\n%s", snap.SymbolCount, dst), mw)
 		}, "JSON Snapshot", "json", defaultName)
 	}, mw)
-	d.Resize(fyne.NewSize(560, 220))
+	d.Resize(fyne.NewSize(620, 520))
 	d.Show()
 }
 

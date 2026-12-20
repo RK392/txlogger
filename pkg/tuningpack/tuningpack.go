@@ -23,8 +23,9 @@ import (
 type ExportFilter string
 
 const (
-	FilterAllCalibration ExportFilter = "all"
-	FilterCoreTuningMaps ExportFilter = "core"
+	FilterAllCalibration  ExportFilter = "all"
+	FilterCoreTuningMaps  ExportFilter = "core"
+	FilterSelectedSymbols ExportFilter = "selected"
 )
 
 // CoreTuningPrefixes lists the calibration symbol families included in the
@@ -84,6 +85,9 @@ type TuningPatch struct {
 	TargetBinSHA256 string        `json:"target_bin_sha256,omitempty"`
 	Description     string        `json:"description"`
 	Changes         []PatchChange `json:"changes"`
+	// FromSnapshot is true when the patch was decoded from an edited BinSnapshot
+	// JSON ("symbols" array); unchanged symbols are automatically filtered out.
+	FromSnapshot bool `json:"-"`
 }
 
 // ValidatedChange holds a validated symbol change ready for diff preview and apply.
@@ -272,6 +276,33 @@ func ParseTxloggerString(s string, cols, rows int) ([]float64, error) {
 	return out, nil
 }
 
+// IsCoreTuningSymbol reports whether name belongs to the Core Tuning Maps preset.
+func IsCoreTuningSymbol(name string) bool {
+	return isCoreTuningSymbol(name)
+}
+
+// AccessibleCalibrationSymbols returns the sorted names of all calibration
+// symbols in fw that can be exported into a BinSnapshot.
+func AccessibleCalibrationSymbols(fw symbol.FirmwareFile) []string {
+	if fw == nil {
+		return nil
+	}
+	var names []string
+	for _, sym := range fw.Symbols() {
+		if !isCalibrationSymbol(sym) {
+			continue
+		}
+		if len(sym.Float64s()) == 0 {
+			continue
+		}
+		names = append(names, sym.Name)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		return strings.ToLower(names[i]) < strings.ToLower(names[j])
+	})
+	return names
+}
+
 // ExportBinSnapshot exports calibration symbols from fw into a BinSnapshot.
 func ExportBinSnapshot(
 	ecuType symbol.ECUType,
@@ -279,6 +310,36 @@ func ExportBinSnapshot(
 	binFilename string,
 	rawBin []byte,
 	filter ExportFilter,
+) (*BinSnapshot, error) {
+	return exportBinSnapshot(ecuType, fw, binFilename, rawBin, filter, nil)
+}
+
+// ExportBinSnapshotSelected exports only the explicitly named calibration
+// symbols from fw into a BinSnapshot.
+func ExportBinSnapshotSelected(
+	ecuType symbol.ECUType,
+	fw symbol.FirmwareFile,
+	binFilename string,
+	rawBin []byte,
+	selectedSymbols []string,
+) (*BinSnapshot, error) {
+	if len(selectedSymbols) == 0 {
+		return nil, fmt.Errorf("no symbols selected for export")
+	}
+	allow := make(map[string]bool, len(selectedSymbols))
+	for _, name := range selectedSymbols {
+		allow[name] = true
+	}
+	return exportBinSnapshot(ecuType, fw, binFilename, rawBin, FilterSelectedSymbols, allow)
+}
+
+func exportBinSnapshot(
+	ecuType symbol.ECUType,
+	fw symbol.FirmwareFile,
+	binFilename string,
+	rawBin []byte,
+	filter ExportFilter,
+	selected map[string]bool,
 ) (*BinSnapshot, error) {
 	if fw == nil {
 		return nil, fmt.Errorf("no firmware binary loaded")
@@ -305,6 +366,9 @@ func ExportBinSnapshot(
 			continue
 		}
 		if filter == FilterCoreTuningMaps && !isCoreTuningSymbol(sym.Name) {
+			continue
+		}
+		if filter == FilterSelectedSymbols && !selected[sym.Name] {
 			continue
 		}
 		vals := sym.Float64s()
@@ -366,7 +430,8 @@ func WriteBinSnapshot(path string, snap *BinSnapshot) error {
 	return os.WriteFile(path, raw, 0o644)
 }
 
-// ReadTuningPatch reads and decodes a TuningPatch JSON file from path.
+// ReadTuningPatch reads and decodes a TuningPatch JSON file from path. It also
+// accepts an edited BinSnapshot JSON ("symbols" array) directly.
 func ReadTuningPatch(path string) (*TuningPatch, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -375,6 +440,42 @@ func ReadTuningPatch(path string) (*TuningPatch, error) {
 	var p TuningPatch
 	if err := json.Unmarshal(raw, &p); err != nil {
 		return nil, fmt.Errorf("invalid patch JSON: %w", err)
+	}
+	if len(p.Changes) > 0 {
+		return &p, nil
+	}
+
+	// Fallback: accept an edited BinSnapshot JSON ("symbols" array)
+	var snap struct {
+		BinFilename string `json:"bin_filename"`
+		BinSHA256   string `json:"bin_sha256"`
+		Symbols     []struct {
+			Name           string          `json:"name"`
+			Values         json.RawMessage `json:"values,omitempty"`
+			TxloggerString string          `json:"txlogger_string,omitempty"`
+		} `json:"symbols"`
+	}
+	if err := json.Unmarshal(raw, &snap); err == nil && len(snap.Symbols) > 0 {
+		p.FromSnapshot = true
+		if p.TargetBinSHA256 == "" {
+			p.TargetBinSHA256 = snap.BinSHA256
+		}
+		if p.Description == "" {
+			if snap.BinFilename != "" {
+				p.Description = "Edited snapshot: " + snap.BinFilename
+			} else {
+				p.Description = "Edited bin snapshot"
+			}
+		}
+		p.Changes = make([]PatchChange, 0, len(snap.Symbols))
+		for _, s := range snap.Symbols {
+			p.Changes = append(p.Changes, PatchChange{
+				Symbol:         s.Name,
+				Reason:         "Edited in snapshot JSON",
+				Values:         s.Values,
+				TxloggerString: s.TxloggerString,
+			})
+		}
 	}
 	return &p, nil
 }
@@ -508,11 +609,31 @@ func ValidatePatch(
 
 		var newVals []float64
 		var err error
-		if strings.TrimSpace(ch.TxloggerString) != "" {
+		hasVals := len(bytesTrimSpace(ch.Values)) > 0 && string(bytesTrimSpace(ch.Values)) != "null"
+		hasStr := strings.TrimSpace(ch.TxloggerString) != ""
+		switch {
+		case hasVals && hasStr:
+			// When both are present (e.g. an edited BinSnapshot), prefer whichever
+			// field actually differs from the loaded binary so editing "values"
+			// alone works without also hand-editing "txlogger_string".
+			valsParsed, vErr := parsePatchValues(ch.Values, rows, cols)
+			strParsed, sErr := ParseTxloggerString(ch.TxloggerString, cols, rows)
+			if vErr != nil && sErr != nil {
+				err = vErr
+			} else if vErr == nil && hasDiff(oldVals, valsParsed) {
+				newVals = valsParsed
+			} else if sErr == nil && hasDiff(oldVals, strParsed) {
+				newVals = strParsed
+			} else if vErr == nil {
+				newVals = valsParsed
+			} else {
+				newVals = strParsed
+			}
+		case hasStr:
 			newVals, err = ParseTxloggerString(ch.TxloggerString, cols, rows)
-		} else if len(ch.Values) > 0 {
+		case hasVals:
 			newVals, err = parsePatchValues(ch.Values, rows, cols)
-		} else {
+		default:
 			err = fmt.Errorf("must specify either values or txlogger_string")
 		}
 		if err != nil {
@@ -521,6 +642,12 @@ func ValidatePatch(
 		}
 		if len(newVals) != len(oldVals) {
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: element count mismatch (got %d, expected %d)", ch.Symbol, len(newVals), len(oldVals)))
+			continue
+		}
+
+		// For edited snapshots, skip untouched symbols so the diff preview only
+		// lists maps that were actually modified.
+		if patch.FromSnapshot && !hasDiff(oldVals, newVals) {
 			continue
 		}
 
@@ -557,7 +684,26 @@ func ValidatePatch(
 			Selected:  true,
 		})
 	}
+	if patch.FromSnapshot && len(res.Changes) == 0 && len(res.Errors) == 0 {
+		res.Errors = append(res.Errors, "no modified symbols found in snapshot (all values match the loaded binary)")
+	}
 	return res
+}
+
+func bytesTrimSpace(b []byte) []byte {
+	return []byte(strings.TrimSpace(string(b)))
+}
+
+func hasDiff(a, b []float64) bool {
+	if len(a) != len(b) {
+		return true
+	}
+	for i := range a {
+		if math.Abs(a[i]-b[i]) > 1e-9 {
+			return true
+		}
+	}
+	return false
 }
 
 // ApplyValidatedChanges applies all selected ValidatedChanges to fw in memory

@@ -262,3 +262,95 @@ func TestTxloggerStringRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+// TestImportEditedSnapshotDirectly verifies that a manually edited exported
+// BinSnapshot JSON ("symbols" array) can be imported directly as a patch:
+// editing "values" alone works even if "txlogger_string" is untouched, and
+// unmodified symbols are filtered out of the diff preview.
+func TestImportEditedSnapshotDirectly(t *testing.T) {
+	fw := newFakeT7FW()
+	origBytes := append([]byte(nil), fw.Bytes()...)
+
+	snap, err := ExportBinSnapshot(symbol.ECU_T7, fw, "stock_t7.bin", origBytes, FilterCoreTuningMaps)
+	if err != nil {
+		t.Fatalf("ExportBinSnapshot: %v", err)
+	}
+	// Simulate a user manually editing only BFuelCal.Map's "values" in the JSON
+	// while leaving its "txlogger_string" and all other symbols untouched.
+	for i := range snap.Symbols {
+		if snap.Symbols[i].Name == "BFuelCal.Map" {
+			snap.Symbols[i].Values = [][]float64{{1.00, 1.05}, {1.10, 1.22}} // changed 1.15 -> 1.22
+		}
+	}
+
+	snapPath := filepath.Join(t.TempDir(), "edited_snapshot.json")
+	if err := WriteBinSnapshot(snapPath, snap); err != nil {
+		t.Fatalf("WriteBinSnapshot: %v", err)
+	}
+
+	patch, err := ReadTuningPatch(snapPath)
+	if err != nil {
+		t.Fatalf("ReadTuningPatch: %v", err)
+	}
+	if !patch.FromSnapshot {
+		t.Fatal("expected FromSnapshot=true")
+	}
+
+	val := ValidatePatch(symbol.ECU_T7, fw, origBytes, patch)
+	if len(val.Errors) > 0 {
+		t.Fatalf("unexpected errors: %v", val.Errors)
+	}
+	if val.SHA256Mismatch {
+		t.Error("unexpected SHA256Mismatch")
+	}
+	if len(val.Changes) != 1 || val.Changes[0].Symbol != "BFuelCal.Map" {
+		t.Fatalf("expected only BFuelCal.Map in changes, got %+v", val.Changes)
+	}
+	if math.Abs(val.Changes[0].NewValues[3]-1.22) > 1e-9 {
+		t.Errorf("BFuelCal.Map[3] = %v, want 1.22", val.Changes[0].NewValues[3])
+	}
+}
+
+// TestImportEditedSnapshotTxloggerStringOnly verifies that editing ONLY
+// "txlogger_string" in an exported snapshot (leaving "values" untouched) works.
+func TestImportEditedSnapshotTxloggerStringOnly(t *testing.T) {
+	fw := newFakeT7FW()
+	origBytes := append([]byte(nil), fw.Bytes()...)
+
+	snap, err := ExportBinSnapshotSelected(symbol.ECU_T7, fw, "stock_t7.bin", origBytes, []string{"InjCorrCal.BattCorrTab", "BFuelCal.Map"})
+	if err != nil {
+		t.Fatalf("ExportBinSnapshotSelected: %v", err)
+	}
+	if snap.SymbolCount != 2 {
+		t.Fatalf("SymbolCount = %d, want 2", snap.SymbolCount)
+	}
+
+	// Edit ONLY txlogger_string for InjCorrCal.BattCorrTab (leaving values untouched)
+	for i := range snap.Symbols {
+		if snap.Symbols[i].Name == "InjCorrCal.BattCorrTab" {
+			snap.Symbols[i].TxloggerString = SerializeTxloggerString([]float64{700, 610, 520}, 3, 1)
+		}
+	}
+
+	snapPath := filepath.Join(t.TempDir(), "edited_str_snapshot.json")
+	if err := WriteBinSnapshot(snapPath, snap); err != nil {
+		t.Fatalf("WriteBinSnapshot: %v", err)
+	}
+
+	patch, err := ReadTuningPatch(snapPath)
+	if err != nil {
+		t.Fatalf("ReadTuningPatch: %v", err)
+	}
+	val := ValidatePatch(symbol.ECU_T7, fw, origBytes, patch)
+	if len(val.Errors) > 0 {
+		t.Fatalf("unexpected errors: %v", val.Errors)
+	}
+	if len(val.Changes) != 1 || val.Changes[0].Symbol != "InjCorrCal.BattCorrTab" {
+		t.Fatalf("expected only InjCorrCal.BattCorrTab, got %+v", val.Changes)
+	}
+	for i, want := range []float64{700, 610, 520} {
+		if math.Abs(val.Changes[0].NewValues[i]-want) > 1e-9 {
+			t.Errorf("BattCorrTab[%d] = %v, want %v", i, val.Changes[0].NewValues[i], want)
+		}
+	}
+}
