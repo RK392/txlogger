@@ -53,6 +53,12 @@ type TuningSettings struct {
 	AggregationMethod     string `json:"aggregation_method"` // "Median" or "Mean"
 	MinValidSamples       int    `json:"min_valid_samples"`
 	ProtectHighRPMThermal bool   `json:"protect_high_rpm_thermal"`
+
+	// Live Tune Gear & Torque Gate Overrides
+	GearLockupMarginNm  float64   `json:"gear_lockup_margin_nm,omitempty"`
+	FallbackMgCPerNm    float64   `json:"fallback_mgc_per_nm,omitempty"`
+	OverrideMManGearLim []float64 `json:"override_m_man_gear_lim,omitempty"`
+	OverrideM5GearLimNm float64   `json:"override_m_5_gear_lim_nm,omitempty"`
 }
 
 // DefaultTuningSettings returns the recommended default tuning settings.
@@ -81,6 +87,8 @@ func DefaultTuningSettings() TuningSettings {
 		AggregationMethod:      "Median",
 		MinValidSamples:        15,
 		ProtectHighRPMThermal:  true,
+		GearLockupMarginNm:     10.0,
+		FallbackMgCPerNm:       3.1,
 	}
 }
 

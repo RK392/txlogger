@@ -1,0 +1,690 @@
+package livetune
+
+import (
+	"fmt"
+	"image/color"
+	"math"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"fyne.io/fyne/v2"
+	"fyne.io/fyne/v2/canvas"
+	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
+	"fyne.io/fyne/v2/theme"
+	"fyne.io/fyne/v2/widget"
+	"github.com/roffe/txlogger/pkg/ebus"
+	"github.com/roffe/txlogger/pkg/widgets/matrixbuilder"
+)
+
+var (
+	_ fyne.Widget    = (*Widget)(nil)
+	_ fyne.Focusable = (*Widget)(nil)
+)
+
+// WidgetConfig configures the interactive Live Tune widget.
+type WidgetConfig struct {
+	Session       *Session
+	Settings      matrixbuilder.TuningSettings
+	ParentWindow  fyne.Window
+	OnSaveShadow  func(s *Session)
+	GetRAMWriter  func() RAMWriter
+}
+
+// Widget is the interactive, keyboard-driven Live Tune (Boost & Fuel) UI.
+type Widget struct {
+	widget.BaseWidget
+
+	cfg     WidgetConfig
+	session *Session
+	seeder  *PedalSeeder
+	gate    GearGateConfig
+	stepper *Stepper
+
+	// Live ebus capture state
+	mu            sync.Mutex
+	capturing     bool
+	captureStart  time.Time
+	liveSample    PullSample
+	pullSamples   []PullSample
+	ebusCancels   []func()
+	consoleLines  []string
+	fuelProposal  FuelProposal
+	boostProposal BoostProposal
+
+	// UI widgets
+	stateLabel       *widget.Label
+	gearPillBg       *canvas.Rectangle
+	gearPillText     *canvas.Text
+	syncBadgeBg      *canvas.Rectangle
+	syncBadgeText    *canvas.Text
+	confirmGearCheck *widget.Check
+
+	colsEntry        *widget.Entry
+	activeColLabel   *widget.Label
+	fuelStepEntry    *widget.Entry
+	boostStepEntry   *widget.Entry
+	freezeAdapCheck  *widget.Check
+	foldIFacCheck    *widget.Check
+	foldIFacSlider   *widget.Slider
+	foldIFacLabel    *widget.Label
+
+	fuelSummaryLbl   *widget.Label
+	fuelDiffLbl      *widget.Label
+	boostSummaryLbl  *widget.Label
+	boostDiffLbl     *widget.Label
+	consoleLbl       *widget.Label
+	tabs             *container.AppTabs
+	content          fyne.CanvasObject
+}
+
+// NewWidget creates the Live Tune widget and subscribes to live ebus streams.
+func NewWidget(cfg WidgetConfig) *Widget {
+	w := &Widget{
+		cfg:     cfg,
+		session: cfg.Session,
+		seeder:  NewPedalSeeder(cfg.Session),
+		gate:    LoadGearGateFromBin(cfg.Session.ShadowFW(), cfg.Settings),
+		stepper: NewStepper([]float64{600, 750, 900, 1050, 1150}),
+	}
+	w.liveSample.IgnOffset = 0
+	w.ExtendBaseWidget(w)
+	w.wireStepperHooks()
+	w.buildUI()
+	w.subscribeEbus()
+	w.refreshUI()
+	return w
+}
+
+func (w *Widget) CreateRenderer() fyne.WidgetRenderer {
+	return widget.NewSimpleRenderer(w.content)
+}
+
+// Focusable implementation for keyboard-driven operation.
+func (w *Widget) FocusGained()    {}
+func (w *Widget) FocusLost()      {}
+func (w *Widget) TypedRune(rune)  {}
+
+func (w *Widget) TypedKey(ev *fyne.KeyEvent) {
+	switch ev.Name {
+	case fyne.KeyReturn, fyne.KeyEnter:
+		w.dispatchKey(KeyEnter)
+	case fyne.KeyRight:
+		w.dispatchKey(KeyRight)
+	case fyne.KeyLeft:
+		w.dispatchKey(KeyLeft)
+	case fyne.KeyUp:
+		w.dispatchKey(KeyUp)
+	case fyne.KeyDown:
+		w.dispatchKey(KeyDown)
+	case fyne.KeyEscape:
+		w.dispatchKey(KeyEscape)
+	}
+}
+
+// Close unsubscribes from ebus and prompts to restore modified pedal rows.
+func (w *Widget) Close() {
+	for _, cancel := range w.ebusCancels {
+		cancel()
+	}
+	w.ebusCancels = nil
+	if w.seeder != nil && w.seeder.IsModified() {
+		w.promptRestorePedalDialog()
+	}
+}
+
+func (w *Widget) appendConsole(msg string) {
+	line := fmt.Sprintf("[%s] %s", time.Now().Format("15:04:05"), msg)
+	w.mu.Lock()
+	w.consoleLines = append(w.consoleLines, line)
+	if len(w.consoleLines) > 120 {
+		w.consoleLines = w.consoleLines[len(w.consoleLines)-120:]
+	}
+	text := strings.Join(w.consoleLines, "\n")
+	w.mu.Unlock()
+	if w.consoleLbl != nil {
+		fyne.Do(func() { w.consoleLbl.SetText(text) })
+	}
+}
+
+func (w *Widget) refreshWriter() {
+	if w.cfg.GetRAMWriter != nil {
+		w.session.SetWriter(w.cfg.GetRAMWriter())
+	}
+}
+
+func (w *Widget) wireStepperHooks() {
+	w.stepper.OnSeedPedal = func(targetMgC float64) error {
+		w.refreshWriter()
+		w.session.Arm()
+		return w.seeder.SeedTopTwoRows(targetMgC)
+	}
+	w.stepper.OnStartCapture = func(targetMgC float64) {
+		w.mu.Lock()
+		w.capturing = true
+		w.captureStart = time.Now()
+		w.pullSamples = w.pullSamples[:0]
+		w.mu.Unlock()
+		w.appendConsole(fmt.Sprintf("Started pull capture for target %.0f mg/c", targetMgC))
+	}
+	w.stepper.OnFinishCapture = func(targetMgC float64) {
+		w.mu.Lock()
+		w.capturing = false
+		samples := append([]PullSample(nil), w.pullSamples...)
+		w.mu.Unlock()
+		w.computeProposals(samples, targetMgC)
+	}
+	w.stepper.OnUploadSRAM = func() error {
+		w.refreshWriter()
+		w.session.Arm()
+		if w.stepper.Mode == ModeBoost {
+			if w.boostProposal.KnockBlocked {
+				return fmt.Errorf("blocked: %s", w.boostProposal.KnockReason)
+			}
+			return w.session.UploadFloat64sWithBounds("BoostCal.RegMap", w.boostProposal.ProposedRegMap)
+		}
+		if w.fuelProposal.KnockBlocked {
+			return fmt.Errorf("blocked: %s", w.fuelProposal.KnockReason)
+		}
+		return w.session.UploadFloat64sWithBounds("BFuelCal.Map", w.fuelProposal.ProposedMap)
+	}
+	w.stepper.OnNudgeReview = func(mode TuneMode, delta float64) {
+		if mode == ModeBoost {
+			for i := range w.boostProposal.ProposedRegMap {
+				if w.boostProposal.CellHits[i] > 0 {
+					w.boostProposal.ProposedRegMap[i] = math.Min(math.Max(w.boostProposal.ProposedRegMap[i]+delta, BoostPWMMinAbs), BoostPWMMaxAbs)
+				}
+			}
+		} else {
+			for i := range w.fuelProposal.ProposedMap {
+				if w.fuelProposal.CellHits[i] > 0 {
+					w.fuelProposal.ProposedMap[i] = math.Min(math.Max(w.fuelProposal.ProposedMap[i]*(1.0+delta/100.0), BFuelMinAbs), BFuelMaxAbs)
+				}
+			}
+		}
+	}
+	w.stepper.OnEscapeDisarm = func() bool {
+		w.mu.Lock()
+		w.capturing = false
+		w.mu.Unlock()
+		w.session.Disarm()
+		return w.seeder.IsModified()
+	}
+}
+
+func (w *Widget) dispatchKey(key KeyAction) {
+	msg := w.stepper.HandleKey(key)
+	w.appendConsole(msg)
+	w.refreshUI()
+	if w.stepper.PromptRestorePedal {
+		w.promptRestorePedalDialog()
+	}
+}
+
+func (w *Widget) promptRestorePedalDialog() {
+	if w.cfg.ParentWindow == nil {
+		return
+	}
+	dialog.ShowConfirm(
+		"Restore Original Pedal Rows?",
+		"PedalMapCal.m_RequestMap top two rows were modified during this Live Tune session.\nRestore the original top two rows to SRAM now?",
+		func(yes bool) {
+			if !yes {
+				return
+			}
+			w.refreshWriter()
+			w.session.Arm()
+			if err := w.seeder.RestoreOriginalRows(); err != nil {
+				w.appendConsole("Failed to restore pedal rows: " + err.Error())
+			} else {
+				w.appendConsole("Restored original PedalMapCal.m_RequestMap top two rows to SRAM.")
+			}
+			w.refreshUI()
+		},
+		w.cfg.ParentWindow,
+	)
+}
+
+func (w *Widget) computeProposals(samples []PullSample, targetMgC float64) {
+	fw := w.session.ShadowFW()
+	if fw == nil {
+		return
+	}
+	// Fuel proposal
+	if sym := fw.GetByName("BFuelCal.Map"); sym != nil {
+		xAxis := matrixbuilder.DefaultAirXSP
+		yAxis := matrixbuilder.DefaultRpmYSP
+		if sx := fw.GetByName("BFuelCal.AirXSP"); sx != nil && len(sx.Float64s()) > 0 {
+			xAxis = sx.Float64s()
+		}
+		if sy := fw.GetByName("BFuelCal.RpmYSP"); sy != nil && len(sy.Float64s()) > 0 {
+			yAxis = sy.Float64s()
+		}
+		curMap := sym.Float64s()
+		tgtLam := matrixbuilder.GetDefaultTargetLambda()
+		if len(tgtLam) != len(curMap) {
+			tgtLam = make([]float64, len(curMap))
+			for i := range tgtLam {
+				tgtLam[i] = 0.85
+			}
+		}
+		w.fuelProposal = ComputeLiveFuelProposal(
+			samples, targetMgC, xAxis, yAxis, curMap, tgtLam,
+			w.gate, w.cfg.Settings, w.session.MaxFuelStepPct,
+		)
+	}
+	// Boost proposal
+	if sym := fw.GetByName("BoostCal.RegMap"); sym != nil {
+		var xAxis, yAxis []float64
+		if sx := fw.GetByName("BoostCal.SetLoadXSP"); sx != nil {
+			xAxis = sx.Float64s()
+		}
+		if sy := fw.GetByName("BoostCal.n_EngSP"); sy != nil {
+			yAxis = sy.Float64s()
+		}
+		curReg := sym.Float64s()
+		foldFrac := 0.60
+		useFold := false
+		if w.foldIFacSlider != nil {
+			foldFrac = w.foldIFacSlider.Value / 100.0
+		}
+		if w.foldIFacCheck != nil {
+			useFold = w.foldIFacCheck.Checked
+		}
+		w.boostProposal = ComputeLiveBoostProposal(
+			samples, targetMgC, xAxis, yAxis, curReg,
+			w.gate, w.cfg.Settings, foldFrac, useFold, w.session.MaxBoostStepPWM,
+		)
+	}
+}
+
+func (w *Widget) buildUI() {
+	w.stateLabel = widget.NewLabelWithStyle("State: SELECT_COLUMN", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
+	w.gearPillBg = canvas.NewRectangle(color.RGBA{0x44, 0x44, 0x44, 0xFF})
+	w.gearPillText = canvas.NewText(string(GateMissingChannel), color.White)
+	w.gearPillText.TextStyle = fyne.TextStyle{Bold: true}
+	w.gearPillText.TextSize = 12
+	gearPill := container.NewStack(w.gearPillBg, container.NewPadded(w.gearPillText))
+
+	w.syncBadgeBg = canvas.NewRectangle(color.RGBA{0x33, 0x55, 0x33, 0xFF})
+	w.syncBadgeText = canvas.NewText("IDLE", color.White)
+	w.syncBadgeText.TextStyle = fyne.TextStyle{Bold: true}
+	w.syncBadgeText.TextSize = 12
+	syncBadge := container.NewStack(w.syncBadgeBg, container.NewPadded(w.syncBadgeText))
+
+	w.confirmGearCheck = widget.NewCheck("Confirm Missing Gear Channel", func(on bool) {
+		w.gate.ConfirmMissingGear = on
+		w.refreshUI()
+	})
+
+	revertBtn := widget.NewButtonWithIcon("Revert All to Flash", theme.HistoryIcon(), func() {
+		w.refreshWriter()
+		if err := w.session.RevertAllToFlash(); err != nil {
+			w.appendConsole("Revert error: " + err.Error())
+		} else {
+			w.seeder.modified = false
+			w.appendConsole("Reverted all modified symbols in SRAM back to original_bin.")
+		}
+		w.refreshUI()
+	})
+
+	saveShadowBtn := widget.NewButtonWithIcon("Save Shadow .bin...", theme.DocumentSaveIcon(), func() {
+		if w.cfg.OnSaveShadow != nil {
+			w.cfg.OnSaveShadow(w.session)
+		}
+	})
+	saveShadowBtn.Importance = widget.HighImportance
+
+	// Pedal Map Seeder panel
+	w.colsEntry = widget.NewEntry()
+	w.colsEntry.SetText("600, 750, 900, 1050, 1150")
+	w.activeColLabel = widget.NewLabelWithStyle("Target: 600 mg/c (1/5)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
+	applyColsBtn := widget.NewButton("Set Sequence", func() {
+		parts := strings.Split(w.colsEntry.Text, ",")
+		var cols []float64
+		for _, p := range parts {
+			if v, err := strconv.ParseFloat(strings.TrimSpace(p), 64); err == nil && v > 0 {
+				cols = append(cols, v)
+			}
+		}
+		if len(cols) > 0 {
+			w.stepper.Columns = cols
+			w.stepper.ColIdx = 0
+			w.appendConsole(fmt.Sprintf("Updated target airmass sequence (%d columns)", len(cols)))
+			w.refreshUI()
+		}
+	})
+	fromFuelAxisBtn := widget.NewButton("From BFuelCal.AirXSP", func() {
+		if fw := w.session.ShadowFW(); fw != nil {
+			if s := fw.GetByName("BFuelCal.AirXSP"); s != nil {
+				w.loadAxisIntoColumns(s.Float64s())
+			}
+		}
+	})
+	fromBoostAxisBtn := widget.NewButton("From BoostCal.SetLoadXSP", func() {
+		if fw := w.session.ShadowFW(); fw != nil {
+			if s := fw.GetByName("BoostCal.SetLoadXSP"); s != nil {
+				w.loadAxisIntoColumns(s.Float64s())
+			}
+		}
+	})
+	seedNowBtn := widget.NewButtonWithIcon("Seed Top 2 Pedal Rows", theme.UploadIcon(), func() {
+		w.refreshWriter()
+		w.session.Arm()
+		if err := w.seeder.SeedTopTwoRows(w.stepper.CurrentTargetMgC()); err != nil {
+			w.appendConsole("Seed error: " + err.Error())
+		} else {
+			w.appendConsole(fmt.Sprintf("Seeded PedalMapCal top 2 rows to %.0f mg/c", w.stepper.CurrentTargetMgC()))
+		}
+		w.refreshUI()
+	})
+	restorePedalBtn := widget.NewButtonWithIcon("Restore Original Pedal Rows", theme.ViewRefreshIcon(), func() {
+		w.refreshWriter()
+		w.session.Arm()
+		if err := w.seeder.RestoreOriginalRows(); err != nil {
+			w.appendConsole("Restore pedal error: " + err.Error())
+		} else {
+			w.appendConsole("Restored original PedalMapCal top 2 rows.")
+		}
+		w.refreshUI()
+	})
+
+	seederPanel := container.NewVBox(
+		widget.NewLabelWithStyle("Pedal Map Seeder (PedalMapCal.m_RequestMap Top 2 Rows)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		container.NewBorder(nil, nil, widget.NewLabel("Targets (mg/c):"),
+			container.NewHBox(applyColsBtn, fromFuelAxisBtn, fromBoostAxisBtn),
+			w.colsEntry,
+		),
+		container.NewHBox(w.activeColLabel, seedNowBtn, restorePedalBtn),
+	)
+
+	// Keyboard-driven Stepper controls (every button displays its exact key hint)
+	btnEnter := widget.NewButton("[Enter] Confirm / Upload", func() { w.dispatchKey(KeyEnter) })
+	btnEnter.Importance = widget.HighImportance
+	btnLeft := widget.NewButton("[←] Prev / Re-adjust", func() { w.dispatchKey(KeyLeft) })
+	btnRight := widget.NewButton("[→] Next Column", func() { w.dispatchKey(KeyRight) })
+	btnUp := widget.NewButton("[↑] Nudge +", func() { w.dispatchKey(KeyUp) })
+	btnDown := widget.NewButton("[↓] Nudge -", func() { w.dispatchKey(KeyDown) })
+	btnEsc := widget.NewButton("[Esc] Disarm / Abort", func() { w.dispatchKey(KeyEscape) })
+	btnEsc.Importance = widget.DangerImportance
+
+	keyBar := container.NewGridWithColumns(6, btnLeft, btnDown, btnUp, btnEnter, btnRight, btnEsc)
+
+	// Fuel Tab
+	w.fuelStepEntry = widget.NewEntry()
+	w.fuelStepEntry.SetText(strconv.FormatFloat(w.session.MaxFuelStepPct, 'f', 1, 64))
+	w.fuelStepEntry.OnChanged = func(s string) {
+		if v, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && v > 0 && v <= 15 {
+			w.session.MaxFuelStepPct = v
+		}
+	}
+	w.fuelSummaryLbl = widget.NewLabel("Capture a pull ([Enter]) to compute RAM_BFuelCal.Map deltas.")
+	w.fuelDiffLbl = widget.NewLabel("")
+	w.fuelDiffLbl.TextStyle = fyne.TextStyle{Monospace: true}
+	fuelTab := container.NewBorder(
+		container.NewVBox(
+			container.NewBorder(nil, nil, widget.NewLabel("Max Step Clamp (±% per write, hard bounds 0.75–1.55):"), nil, w.fuelStepEntry),
+			w.fuelSummaryLbl,
+		),
+		nil, nil, nil,
+		container.NewVScroll(w.fuelDiffLbl),
+	)
+
+	// Boost Tab
+	w.boostStepEntry = widget.NewEntry()
+	w.boostStepEntry.SetText(strconv.FormatFloat(w.session.MaxBoostStepPWM, 'f', 1, 64))
+	w.boostStepEntry.OnChanged = func(s string) {
+		if v, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && v > 0 && v <= 15 {
+			w.session.MaxBoostStepPWM = v
+		}
+	}
+	w.freezeAdapCheck = widget.NewCheck("Freeze Boost Adaptation in SRAM (EnableBoostAdap=0, Adaption=0)", func(on bool) {
+		w.refreshWriter()
+		w.session.Arm()
+		if err := SetBoostAdaptationFrozen(w.session, on); err != nil {
+			w.appendConsole("Boost adaptation toggle error: " + err.Error())
+		} else if on {
+			w.appendConsole("Froze T7 boost adaptation in SRAM (EnableBoostAdap=0, Adaption=0).")
+		} else {
+			w.appendConsole("Restored T7 boost adaptation in SRAM (EnableBoostAdap=1).")
+		}
+		w.refreshUI()
+	})
+	w.foldIFacCheck = widget.NewCheck("Fold Steady BoostProt.IFac Fraction into RegMap", nil)
+	w.foldIFacLabel = widget.NewLabel("60%")
+	w.foldIFacSlider = widget.NewSlider(50, 70)
+	w.foldIFacSlider.Step = 5
+	w.foldIFacSlider.SetValue(60)
+	w.foldIFacSlider.OnChanged = func(v float64) {
+		w.foldIFacLabel.SetText(fmt.Sprintf("%d%%", int(v)))
+	}
+
+	makePIDNudge := func(sym string, label string, delta float64) *widget.Button {
+		return widget.NewButton(label, func() {
+			w.refreshWriter()
+			w.session.Arm()
+			if err := NudgePIDMap(w.session, sym, 0, delta); err != nil {
+				w.appendConsole(fmt.Sprintf("PID nudge %s failed: %v", sym, err))
+			} else {
+				w.appendConsole(fmt.Sprintf("Nudged %s by %+.1f", sym, delta))
+			}
+			w.refreshUI()
+		})
+	}
+	pidBar := container.NewHBox(
+		widget.NewLabel("Manual PID Nudge:"),
+		makePIDNudge("BoostCal.PMap", "P -1", -1), makePIDNudge("BoostCal.PMap", "P +1", +1),
+		makePIDNudge("BoostCal.IMap", "I -1", -1), makePIDNudge("BoostCal.IMap", "I +1", +1),
+		makePIDNudge("BoostCal.DMap", "D -1", -1), makePIDNudge("BoostCal.DMap", "D +1", +1),
+	)
+
+	w.boostSummaryLbl = widget.NewLabel("Capture a pull ([Enter]) to compute RAM_BoostCal.RegMap deltas & overshoot.")
+	w.boostDiffLbl = widget.NewLabel("")
+	w.boostDiffLbl.TextStyle = fyne.TextStyle{Monospace: true}
+	boostTab := container.NewBorder(
+		container.NewVBox(
+			w.freezeAdapCheck,
+			container.NewGridWithColumns(2,
+				container.NewBorder(nil, nil, widget.NewLabel("Max Step (±% PWM, 0–95%):"), nil, w.boostStepEntry),
+				container.NewBorder(nil, nil, w.foldIFacCheck, w.foldIFacLabel, w.foldIFacSlider),
+			),
+			pidBar,
+			w.boostSummaryLbl,
+		),
+		nil, nil, nil,
+		container.NewVScroll(w.boostDiffLbl),
+	)
+
+	w.tabs = container.NewAppTabs(
+		container.NewTabItemWithIcon("Fuel (RAM_BFuelCal.Map)", theme.GridIcon(), fuelTab),
+		container.NewTabItemWithIcon("Boost (RAM_BoostCal.RegMap & PID)", theme.MediaFastForwardIcon(), boostTab),
+	)
+	w.tabs.OnSelected = func(it *container.TabItem) {
+		if strings.HasPrefix(it.Text, "Boost") {
+			w.stepper.Mode = ModeBoost
+		} else {
+			w.stepper.Mode = ModeFuel
+		}
+	}
+
+	w.consoleLbl = widget.NewLabel("Live Tune console ready. Press [Enter] to begin.")
+	w.consoleLbl.TextStyle = fyne.TextStyle{Monospace: true}
+	consoleBox := container.NewBorder(
+		widget.NewLabelWithStyle("Live Tune Status Console", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		nil, nil, nil,
+		container.NewVScroll(w.consoleLbl),
+	)
+
+	topBar := container.NewVBox(
+		container.NewHBox(w.stateLabel, gearPill, syncBadge, w.confirmGearCheck, revertBtn, saveShadowBtn),
+		widget.NewSeparator(),
+		seederPanel,
+		widget.NewSeparator(),
+		keyBar,
+		widget.NewSeparator(),
+	)
+
+	split := container.NewVSplit(w.tabs, consoleBox)
+	split.Offset = 0.72
+	w.content = container.NewBorder(topBar, nil, nil, nil, split)
+}
+
+func (w *Widget) loadAxisIntoColumns(axis []float64) {
+	if len(axis) == 0 {
+		return
+	}
+	var parts []string
+	var cols []float64
+	for _, v := range axis {
+		if v >= 500 {
+			cols = append(cols, v)
+			parts = append(parts, strconv.FormatFloat(v, 'f', 0, 64))
+		}
+	}
+	if len(cols) == 0 {
+		for _, v := range axis {
+			cols = append(cols, v)
+			parts = append(parts, strconv.FormatFloat(v, 'f', 0, 64))
+		}
+	}
+	w.colsEntry.SetText(strings.Join(parts, ", "))
+	w.stepper.Columns = cols
+	w.stepper.ColIdx = 0
+	w.refreshUI()
+}
+
+func (w *Widget) refreshUI() {
+	if w.stateLabel == nil {
+		return
+	}
+	w.stateLabel.SetText(fmt.Sprintf("State: %s | Mode: %s", w.stepper.State, w.stepper.Mode))
+	w.activeColLabel.SetText(fmt.Sprintf("Target: %.0f mg/c (%d/%d)",
+		w.stepper.CurrentTargetMgC(), w.stepper.ColIdx+1, max(len(w.stepper.Columns), 1)))
+
+	// Update sync badge
+	targetSym := "BFuelCal.Map"
+	if w.stepper.Mode == ModeBoost {
+		targetSym = "BoostCal.RegMap"
+	}
+	st := w.session.SyncStateOf(targetSym)
+	if w.session.IsDisarmed() {
+		w.syncBadgeBg.FillColor = color.RGBA{0x88, 0x55, 0x11, 0xFF}
+		w.syncBadgeText.Text = "DISARMED"
+	} else if st == SyncUnsynced || w.stepper.LastUploadFailed {
+		w.syncBadgeBg.FillColor = color.RGBA{0xB0, 0x22, 0x22, 0xFF}
+		w.syncBadgeText.Text = "UNSYNCED"
+	} else if st == SyncSynced {
+		w.syncBadgeBg.FillColor = color.RGBA{0x1F, 0x7A, 0x3A, 0xFF}
+		w.syncBadgeText.Text = "SYNCED"
+	} else {
+		w.syncBadgeBg.FillColor = color.RGBA{0x44, 0x44, 0x44, 0xFF}
+		w.syncBadgeText.Text = "IDLE"
+	}
+	w.syncBadgeBg.Refresh()
+	w.syncBadgeText.Refresh()
+
+	// Update Gear/Torque pill from live sample
+	w.mu.Lock()
+	ls := w.liveSample
+	w.mu.Unlock()
+	gr := w.gate.EvaluateSample(SampleGateInput{
+		HasGearChannel:  ls.HasGear,
+		GearCode:        ls.GearCode,
+		HasActiveAirDem: ls.HasActiveAirDem,
+		ActiveAirDem:    ls.ActiveAirDem,
+		TargetMgC:       w.stepper.CurrentTargetMgC(),
+		RPM:             ls.RPM,
+	})
+	w.gearPillText.Text = string(gr.Decision)
+	switch gr.Decision {
+	case GatePassLockup, GatePassUnlocked:
+		w.gearPillBg.FillColor = color.RGBA{0x1F, 0x7A, 0x3A, 0xFF}
+	case GateWarnSlip:
+		w.gearPillBg.FillColor = color.RGBA{0xB8, 0x73, 0x00, 0xFF}
+	default:
+		w.gearPillBg.FillColor = color.RGBA{0x9E, 0x2A, 0x2B, 0xFF}
+	}
+	w.gearPillBg.Refresh()
+	w.gearPillText.Refresh()
+
+	// Update Fuel & Boost diff summaries
+	fp := w.fuelProposal
+	if fp.KnockBlocked {
+		w.fuelSummaryLbl.SetText("BLOCKED: " + fp.KnockReason)
+	} else if fp.ValidSamples > 0 || fp.UpdatedCells > 0 {
+		w.fuelSummaryLbl.SetText(fmt.Sprintf("Valid samples: %d | Updated cells: %d | Rejected (Gear: %d, Slip: %d, TrqLim: %d)",
+			fp.ValidSamples, fp.UpdatedCells, fp.RejectedGear, fp.RejectedSlip, fp.RejectedTrqLim))
+		var sb strings.Builder
+		for i, d := range fp.Deltas {
+			if math.Abs(d) > 1e-6 {
+				sb.WriteString(fmt.Sprintf("Cell[%3d] hits=%2d  new=%.2f  delta=%+.2f\n", i, fp.CellHits[i], fp.ProposedMap[i], d))
+			}
+		}
+		w.fuelDiffLbl.SetText(sb.String())
+	}
+
+	bp := w.boostProposal
+	if bp.KnockBlocked {
+		w.boostSummaryLbl.SetText("BLOCKED: " + bp.KnockReason)
+	} else if bp.ValidSamples > 0 || bp.UpdatedCells > 0 {
+		w.boostSummaryLbl.SetText(fmt.Sprintf("Valid on-target samples: %d | Updated cells: %d | Peak Overshoot: %+.0f mg/c | Spool Error: %.0f mg/c",
+			bp.ValidSamples, bp.UpdatedCells, bp.PeakOvershoot, bp.SpoolErrorMgC))
+		var sb strings.Builder
+		for i, d := range bp.Deltas {
+			if math.Abs(d) > 1e-6 {
+				sb.WriteString(fmt.Sprintf("Cell[%3d] hits=%2d  new=%.1f%%  delta=%+.1f%% PWM\n", i, bp.CellHits[i], bp.ProposedRegMap[i], d))
+			}
+		}
+		w.boostDiffLbl.SetText(sb.String())
+	}
+}
+
+func (w *Widget) subscribeEbus() {
+	sub := func(topic string, fn func(float64)) {
+		w.ebusCancels = append(w.ebusCancels, ebus.SubscribeFunc(topic, func(v float64) {
+			w.mu.Lock()
+			fn(v)
+			w.mu.Unlock()
+		}))
+	}
+	sub("ActualIn.n_Engine", func(v float64) { w.liveSample.RPM = v })
+	sub("MAF.m_AirInlet", func(v float64) { w.liveSample.MAF = v })
+	sub("MAF.m_AirInletBoost", func(v float64) { w.liveSample.MAFBoost = v })
+	sub("Boost.SetValue", func(v float64) { w.liveSample.BoostSetValue = v })
+	sub("Out.PWM_BoostCntrl", func(v float64) { w.liveSample.OutPWMBst = v })
+	sub("BoostProt.RegConValue", func(v float64) { w.liveSample.RegConValue = v })
+	sub("BoostProt.PFac", func(v float64) { w.liveSample.PFac = v })
+	sub("BoostProt.IFac", func(v float64) { w.liveSample.IFac = v })
+	sub("BoostProt.DFac", func(v float64) { w.liveSample.DFac = v })
+	sub("BoostProt.OffsetHighAlt", func(v float64) { w.liveSample.OffsetHighAlt = v })
+	sub("BoostProt.OffsetTemp", func(v float64) { w.liveSample.OffsetTemp = v })
+	sub("BoostProt.pwm_E85adj", func(v float64) { w.liveSample.PWME85Adj = v })
+	sub("Out.X_AccPedal", func(v float64) { w.liveSample.PedalOut = v })
+	sub("ActualIn.p_AirInlet", func(v float64) { w.liveSample.PressBar = v })
+	sub("ActualIn.T_Engine", func(v float64) { w.liveSample.TEngine = v })
+	sub("ActualIn.T_AirInlet", func(v float64) { w.liveSample.TAirInlet = v })
+	sub("FCut.CutStatus", func(v float64) { w.liveSample.FCut = v })
+	sub("Lambda.LambdaInt", func(v float64) { w.liveSample.LambdaInt = v })
+	sub("Lambda.External", func(v float64) { w.liveSample.LambdaExternal = v })
+	sub("IgnProt.fi_Offset", func(v float64) { w.liveSample.IgnOffset = v })
+	sub("KnkDetAdap.KnkCntCyl.Cyl1", func(v float64) { w.liveSample.KnkCntCyl[0] = v; w.liveSample.HasKnkCnt = true })
+	sub("KnkDetAdap.KnkCntCyl.Cyl2", func(v float64) { w.liveSample.KnkCntCyl[1] = v; w.liveSample.HasKnkCnt = true })
+	sub("KnkDetAdap.KnkCntCyl.Cyl3", func(v float64) { w.liveSample.KnkCntCyl[2] = v; w.liveSample.HasKnkCnt = true })
+	sub("KnkDetAdap.KnkCntCyl.Cyl4", func(v float64) { w.liveSample.KnkCntCyl[3] = v; w.liveSample.HasKnkCnt = true })
+	sub("In.X_ActualGear", func(v float64) { w.liveSample.GearCode = int(math.Round(v)); w.liveSample.HasGear = true })
+	sub("ECMStat.ST_ActiveAirDem", func(v float64) { w.liveSample.ActiveAirDem = int(math.Round(v)); w.liveSample.HasActiveAirDem = true })
+
+	w.ebusCancels = append(w.ebusCancels, ebus.SubscribeFunc(ebus.TOPIC_FRAME, func(_ float64) {
+		w.mu.Lock()
+		if w.capturing {
+			snap := w.liveSample
+			snap.TimeSec = time.Since(w.captureStart).Seconds()
+			w.pullSamples = append(w.pullSamples, snap)
+		}
+		w.mu.Unlock()
+	}))
+}
