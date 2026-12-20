@@ -32,10 +32,6 @@ func (mw *MainWindow) openSymbolCompare() {
 		mw.Error(fmt.Errorf("no binary loaded"))
 		return
 	}
-	if mw.dlc != nil {
-		mw.Error(errors.New("stop logging before comparing binaries"))
-		return
-	}
 	dir := mw.dialogDir(settings.PrefsDialogDirCompareBin, defaultBinDir)
 	widgets.SelectFileInDir(dir, func(r fyne.URIReadCloser) {
 		defer r.Close()
@@ -194,7 +190,88 @@ func (mw *MainWindow) showSymbolCompare(typ symbol.ECUType, otherName string, ot
 	})
 	exportPatchBtn.Importance = widget.HighImportance
 
-	leftPane := container.NewBorder(nil, exportPatchBtn, nil, nil, cmp)
+	uploadECUBtn := widget.NewButtonWithIcon("Upload to ECU...", theme.UploadIcon(), func() {
+		if mw.dlc == nil {
+			mw.Error(errors.New("not connected to ECU — start logging/connect to ECU first"))
+			return
+		}
+		ramAddr := mw.profile().RAMAddress
+		if ramAddr == nil {
+			mw.Error(fmt.Errorf("live ECU RAM upload is not supported for %s", mw.profile().Name))
+			return
+		}
+
+		curName := filepath.Base(mw.filename)
+		if curName == "" || curName == "." {
+			curName = "Current"
+		}
+		optFromOther := fmt.Sprintf("Upload values from %s (Other)", otherName)
+		optFromCur := fmt.Sprintf("Upload values from %s (Current)", curName)
+		srcRadio := widget.NewRadioGroup([]string{optFromOther, optFromCur}, nil)
+		srcRadio.SetSelected(optFromOther)
+
+		selected := make([]bool, len(diffs))
+		checks := make([]*widget.Check, len(diffs))
+		checkObjs := make([]fyne.CanvasObject, len(diffs))
+		for i, diff := range diffs {
+			idx := i
+			selected[idx] = true
+			chk := widget.NewCheck(diff.Name, func(on bool) {
+				selected[idx] = on
+			})
+			chk.SetChecked(true)
+			checks[idx] = chk
+			checkObjs[idx] = chk
+		}
+
+		selAllBtn := widget.NewButton("Select All", func() {
+			for i, chk := range checks {
+				selected[i] = true
+				chk.SetChecked(true)
+			}
+		})
+		selNoneBtn := widget.NewButton("Select None", func() {
+			for i, chk := range checks {
+				selected[i] = false
+				chk.SetChecked(false)
+			}
+		})
+
+		top := container.NewVBox(
+			widget.NewLabel(fmt.Sprintf("%d differing symbol(s). Choose source values and symbols to upload to ECU RAM:", len(diffs))),
+			srcRadio,
+			container.NewHBox(selAllBtn, selNoneBtn),
+		)
+		listScroll := container.NewVScroll(container.NewVBox(checkObjs...))
+		body := container.NewBorder(top, nil, nil, nil, listScroll)
+
+		d := dialog.NewCustomConfirm("Upload Compared Symbols to ECU", "Upload", "Cancel", body, func(ok bool) {
+			if !ok {
+				return
+			}
+			var chosen []string
+			for i, diff := range diffs {
+				if selected[i] {
+					chosen = append(chosen, diff.Name)
+				}
+			}
+			if len(chosen) == 0 {
+				mw.Error(errors.New("no symbols selected to upload"))
+				return
+			}
+			srcFW := other
+			if srcRadio.Selected == optFromCur {
+				srcFW = mw.fw
+			}
+			items, skipped := buildCompareUploadItems(mw.fw, srcFW, ramAddr, chosen)
+			mw.showECUUploadDialog("Upload Compared Symbols to ECU", items, skipped)
+		}, mw)
+		d.Resize(fyne.NewSize(560, 480))
+		d.Show()
+	})
+
+	actionBtns := container.NewVBox(uploadECUBtn, exportPatchBtn)
+	leftPane := container.NewBorder(nil, actionBtns, nil, nil, cmp)
 	split := container.NewHSplit(leftPane, mapTabs)
 	split.Offset = 0.3
 	inner := multiwindow.NewInnerWindowWithIcon("Compare with "+otherName, split, theme.SearchReplaceIcon())

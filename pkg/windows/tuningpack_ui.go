@@ -220,6 +220,12 @@ func (mw *MainWindow) importTuningPatchDialog() {
 }
 
 func (mw *MainWindow) showPatchDiffPreviewDialog(val *tuningpack.ValidationResult) {
+	noChangesOnly := len(val.Changes) == 0 && len(val.Unchanged) > 0
+	items := val.Changes
+	if noChangesOnly {
+		items = val.Unchanged
+	}
+
 	headerLines := []string{}
 	if val.Description != "" {
 		headerLines = append(headerLines, "Description: "+val.Description)
@@ -230,14 +236,19 @@ func (mw *MainWindow) showPatchDiffPreviewDialog(val *tuningpack.ValidationResul
 			shortHash(val.ExpectedSHA256), shortHash(val.ActualSHA256),
 		))
 	}
-	if len(val.Errors) > 0 {
+	if noChangesOnly {
+		headerLines = append(headerLines, fmt.Sprintf(
+			"No differences detected vs. the loaded binary (%d matching symbol(s)). You can still select all or specific symbols to upload to a connected ECU.",
+			len(items),
+		))
+	} else if len(val.Errors) > 0 {
 		headerLines = append(headerLines, "Validation errors:\n- "+strings.Join(val.Errors, "\n- "))
 	}
 
 	headerLbl := widget.NewLabel(strings.Join(headerLines, "\n"))
 	headerLbl.Wrapping = fyne.TextWrapWord
 
-	if len(val.Changes) == 0 {
+	if len(items) == 0 {
 		dialog.ShowError(fmt.Errorf("no valid changes in patch:\n%s", strings.Join(val.Errors, "\n")), mw)
 		return
 	}
@@ -249,10 +260,10 @@ func (mw *MainWindow) showPatchDiffPreviewDialog(val *tuningpack.ValidationResul
 	diffScroll := container.NewScroll(diffText)
 
 	showChange := func(idx int) {
-		if idx < 0 || idx >= len(val.Changes) {
+		if idx < 0 || idx >= len(items) {
 			return
 		}
-		ch := val.Changes[idx]
+		ch := items[idx]
 		reason := ch.Reason
 		if reason == "" {
 			reason = "(no reason specified)"
@@ -263,13 +274,15 @@ func (mw *MainWindow) showPatchDiffPreviewDialog(val *tuningpack.ValidationResul
 	}
 
 	// Build checkbox list on the left
-	checks := make([]fyne.CanvasObject, 0, len(val.Changes))
-	for i := range val.Changes {
+	checkWidgets := make([]*widget.Check, 0, len(items))
+	checks := make([]fyne.CanvasObject, 0, len(items))
+	for i := range items {
 		idx := i
-		chk := widget.NewCheck(val.Changes[idx].Symbol, func(on bool) {
-			val.Changes[idx].Selected = on
+		chk := widget.NewCheck(items[idx].Symbol, func(on bool) {
+			items[idx].Selected = on
 		})
-		chk.SetChecked(true)
+		chk.SetChecked(items[idx].Selected)
+		checkWidgets = append(checkWidgets, chk)
 		viewBtn := widget.NewButtonWithIcon("", theme.VisibilityIcon(), func() {
 			showChange(idx)
 		})
@@ -277,12 +290,53 @@ func (mw *MainWindow) showPatchDiffPreviewDialog(val *tuningpack.ValidationResul
 	}
 	showChange(0)
 
-	left := container.NewVScroll(container.NewVBox(checks...))
+	selAllBtn := widget.NewButton("Select All", func() {
+		for i, chk := range checkWidgets {
+			items[i].Selected = true
+			chk.SetChecked(true)
+		}
+	})
+	selNoneBtn := widget.NewButton("Select None", func() {
+		for i, chk := range checkWidgets {
+			items[i].Selected = false
+			chk.SetChecked(false)
+		}
+	})
+
+	left := container.NewBorder(
+		container.NewHBox(selAllBtn, selNoneBtn),
+		nil, nil, nil,
+		container.NewVScroll(container.NewVBox(checks...)),
+	)
 	right := container.NewBorder(reasonLbl, nil, nil, nil, diffScroll)
 	split := container.NewHSplit(left, right)
 	split.Offset = 0.30
 
-	body := container.NewBorder(headerLbl, nil, nil, nil, split)
+	uploadECUBtn := widget.NewButtonWithIcon("Upload Selected to ECU...", theme.UploadIcon(), func() {
+		if mw.dlc == nil {
+			mw.Error(fmt.Errorf("not connected to ECU — start logging/connect to ECU first"))
+			return
+		}
+		ramAddr := mw.profile().RAMAddress
+		if ramAddr == nil {
+			mw.Error(fmt.Errorf("live ECU RAM upload is not supported for %s", mw.profile().Name))
+			return
+		}
+		uploadItems, skipped := buildPatchUploadItems(mw.fw, ramAddr, items)
+		mw.showECUUploadDialog("Upload Patch Symbols to ECU", uploadItems, skipped)
+	})
+	if noChangesOnly {
+		uploadECUBtn.Importance = widget.HighImportance
+	}
+
+	body := container.NewBorder(headerLbl, uploadECUBtn, nil, nil, split)
+
+	if noChangesOnly {
+		d := dialog.NewCustom("Import Patch / Tuning Pack — No File Differences", "Close", body, mw)
+		d.Resize(fyne.NewSize(960, 620))
+		d.Show()
+		return
+	}
 
 	d := dialog.NewCustomConfirm("Import Patch / Tuning Pack — Diff Preview", "Apply & Save As New .bin", "Cancel", body, func(ok bool) {
 		if !ok {

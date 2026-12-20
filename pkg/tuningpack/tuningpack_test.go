@@ -393,3 +393,36 @@ func TestBuildDiffPatchChangedSymbolsOnly(t *testing.T) {
 		t.Fatalf("ValidatePatch failed: mismatch=%v errors=%v changes=%d", val.SHA256Mismatch, val.Errors, len(val.Changes))
 	}
 }
+
+// TestValidateUnmodifiedSnapshotPopulatesUnchanged verifies that importing an
+// unmodified snapshot records its valid symbols in Unchanged so the UI can
+// still offer ECU upload for all or selected symbols.
+func TestValidateUnmodifiedSnapshotPopulatesUnchanged(t *testing.T) {
+	fw := newFakeT7FW()
+	origBytes := append([]byte(nil), fw.Bytes()...)
+
+	snap, err := ExportBinSnapshotSelected(symbol.ECU_T7, fw, "stock_t7.bin", origBytes, []string{"BFuelCal.Map", "InjCorrCal.BattCorrTab"})
+	if err != nil {
+		t.Fatalf("ExportBinSnapshotSelected: %v", err)
+	}
+	snapPath := filepath.Join(t.TempDir(), "unmodified_snapshot.json")
+	if err := WriteBinSnapshot(snapPath, snap); err != nil {
+		t.Fatalf("WriteBinSnapshot: %v", err)
+	}
+	patch, err := ReadTuningPatch(snapPath)
+	if err != nil {
+		t.Fatalf("ReadTuningPatch: %v", err)
+	}
+	val := ValidatePatch(symbol.ECU_T7, fw, origBytes, patch)
+	if len(val.Changes) != 0 {
+		t.Fatalf("Changes = %d, want 0", len(val.Changes))
+	}
+	if len(val.Unchanged) != 2 {
+		t.Fatalf("Unchanged = %d, want 2", len(val.Unchanged))
+	}
+	for _, u := range val.Unchanged {
+		if !u.Selected {
+			t.Errorf("Unchanged symbol %s should default to Selected=true", u.Symbol)
+		}
+	}
+}

@@ -110,6 +110,7 @@ type ValidationResult struct {
 	ActualSHA256   string
 	Description    string
 	Changes        []ValidatedChange
+	Unchanged      []ValidatedChange
 	Errors         []string
 }
 
@@ -744,11 +745,10 @@ func ValidatePatch(
 			continue
 		}
 
-		// For edited snapshots, skip untouched symbols so the diff preview only
-		// lists maps that were actually modified.
-		if patch.FromSnapshot && !hasDiff(oldVals, newVals) {
-			continue
-		}
+		// For edited snapshots, track untouched symbols separately so the diff
+		// preview lists modified maps while still allowing ECU upload when no
+		// differences are detected against the loaded binary.
+		unchanged := patch.FromSnapshot && !hasDiff(oldVals, newVals)
 
 		minB, maxB := symbolEngineeringBounds(sym)
 		boundErr := false
@@ -772,7 +772,7 @@ func ValidatePatch(
 		for i := range oldVals {
 			deltas[i] = newVals[i] - oldVals[i]
 		}
-		res.Changes = append(res.Changes, ValidatedChange{
+		vc := ValidatedChange{
 			Symbol:    ch.Symbol,
 			Reason:    ch.Reason,
 			Rows:      rows,
@@ -781,7 +781,12 @@ func ValidatePatch(
 			NewValues: newVals,
 			Deltas:    deltas,
 			Selected:  true,
-		})
+		}
+		if unchanged {
+			res.Unchanged = append(res.Unchanged, vc)
+		} else {
+			res.Changes = append(res.Changes, vc)
+		}
 	}
 	if patch.FromSnapshot && len(res.Changes) == 0 && len(res.Errors) == 0 {
 		res.Errors = append(res.Errors, "no modified symbols found in snapshot (all values match the loaded binary)")
