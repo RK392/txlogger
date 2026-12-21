@@ -90,6 +90,7 @@ type MainWindow struct {
 
 	dlc             datalogger.IClient
 	dlcCancel       context.CancelFunc
+	dlcDone         chan struct{}
 	buttonsDisabled bool
 	settings        *settings.Widget
 	statusText      *widget.Label

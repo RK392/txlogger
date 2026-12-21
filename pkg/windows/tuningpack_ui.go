@@ -373,8 +373,38 @@ func (mw *MainWindow) showPatchDiffPreviewDialog(val *tuningpack.ValidationResul
 				return
 			}
 			mw.Log(fmt.Sprintf("Applied %d patched symbol(s) and saved checksummed binary to %s", applied, dst))
-			dialog.ShowInformation("Patch Applied",
-				fmt.Sprintf("Applied %d symbol(s) and saved new binary:\n%s", applied, dst), mw)
+			loggingActive := mw.loggingRunning || mw.dlc != nil
+			msg := fmt.Sprintf("Applied %d symbol(s) and saved new binary:\n%s\n\nWould you like to open the patched binary now?", applied, dst)
+			confirmText := "Open Patched Bin"
+			if loggingActive {
+				msg = fmt.Sprintf("Applied %d symbol(s) and saved new binary:\n%s\n\nLive logging is currently active. Stop logging and open the patched binary now?", applied, dst)
+				confirmText = "Stop Logging & Open Patched Bin"
+			}
+			confirm := dialog.NewConfirm("Patch Applied", msg, func(openNew bool) {
+				if !openNew {
+					return
+				}
+				openPatched := func() {
+					if err := mw.LoadSymbolsFromFile(dst); err != nil {
+						mw.Error(err)
+						return
+					}
+				}
+				if mw.loggingRunning || mw.dlc != nil {
+					mw.stopLoggingAndThen(5*time.Second, func(timedOut bool) {
+						if timedOut && (mw.loggingRunning || mw.dlc != nil) {
+							mw.Error(fmt.Errorf("timed out waiting for logging to stop; please stop logging manually before opening %s", filepath.Base(dst)))
+							return
+						}
+						openPatched()
+					})
+					return
+				}
+				openPatched()
+			}, mw)
+			confirm.SetConfirmText(confirmText)
+			confirm.SetDismissText("Stay on Current Bin")
+			confirm.Show()
 		}, "Binary file", "bin", filepath.Base(defaultDst))
 	}, mw)
 	d.Resize(fyne.NewSize(960, 640))

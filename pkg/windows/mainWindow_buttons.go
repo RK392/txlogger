@@ -314,6 +314,8 @@ func (mw *MainWindow) startLogging() {
 	mw.canLED.On()
 	ctx, cancel := context.WithCancel(context.Background())
 	mw.dlcCancel = cancel
+	done := make(chan struct{})
+	mw.dlcDone = done
 	go func() {
 		defer cancel()
 		mw.Log("Connecting to " + deviceName)
@@ -329,6 +331,35 @@ func (mw *MainWindow) startLogging() {
 			mw.buttons.logBtn.SetText("Start")
 			mw.canLED.Off()
 			mw.counters.fpsCounterLabel.SetText("Fps: 0")
+			close(done)
+		})
+	}()
+}
+
+// stopLoggingAndThen stops active live logging asynchronously, waits up to
+// timeout for teardown and UI reset to finish, and invokes onStopped on the
+// Fyne UI goroutine.
+func (mw *MainWindow) stopLoggingAndThen(timeout time.Duration, onStopped func(timedOut bool)) {
+	dlc := mw.dlc
+	cancel := mw.dlcCancel
+	done := mw.dlcDone
+	go func() {
+		if dlc != nil {
+			dlc.Close()
+		}
+		if cancel != nil {
+			cancel()
+		}
+		timedOut := false
+		if done != nil {
+			select {
+			case <-done:
+			case <-time.After(timeout):
+				timedOut = true
+			}
+		}
+		fyne.Do(func() {
+			onStopped(timedOut)
 		})
 	}()
 }
