@@ -34,12 +34,22 @@ func newFakeOpenT7FW() *fakeLiveFW {
 		col.Add(sym)
 	}
 
-	// AirCtrlCal.m_MaxAirTab: 16 x uint16 = 32 bytes (stock ceiling 1450 mg/c)
-	maxAirVals := make([]float64, 16)
-	for i := range maxAirVals {
-		maxAirVals[i] = 1450
+	// BstKnkCal.MaxAirmassAu & MaxAirmass: 16x16 uint16 = 512 bytes each
+	// Include lower negative-offset knock pullback cells (e.g. 500 mg/c) to verify
+	// min(orig, target) preserves knock pullback safety.
+	maxAirAu := make([]float64, 256)
+	maxAirMan := make([]float64, 256)
+	for i := range maxAirAu {
+		if i%16 < 3 {
+			maxAirAu[i] = 500
+			maxAirMan[i] = 500
+		} else {
+			maxAirAu[i] = 1400
+			maxAirMan[i] = 1450
+		}
 	}
-	add("AirCtrlCal.m_MaxAirTab", 0x00F00120, symbol.KONST, 1.0, maxAirVals)
+	add("BstKnkCal.MaxAirmassAu", 0x00F00500, symbol.KONST, 1.0, maxAirAu)
+	add("BstKnkCal.MaxAirmass", 0x00F00700, symbol.KONST, 1.0, maxAirMan)
 
 	// BFuelCal.Map: 2x2
 	add("BFuelCal.AirXSP", 0x00F00200, symbol.KONST, 1.0, []float64{500, 900})
@@ -239,24 +249,30 @@ func TestGearAndTorqueGate(t *testing.T) {
 		}
 	}
 
-	// Secondary limiter check: unexpected limiters (21 TCM, 23 Auto Gearbox, 50 Knock, 61/62 Tip-in/out, 70 FCut) reject even in lockup
-	for _, limCode := range []int{21, 23, 50, 61, 62, 70} {
+	// Secondary limiter check: unexpected limiters (12 idle, 21 TCM, 23 Auto Gearbox, 41 decel, 61/62 tip-in/out, 70 FCut) reject even in lockup
+	for _, limCode := range []int{12, 21, 23, 41, 61, 62, 70} {
 		r = gate.EvaluateSample(SampleGateInput{
-			HasGearChannel: true, GearCode: 11, HasActiveAirDem: true, ActiveAirDem: limCode, TargetMgC: 900, RPM: 3500,
+			HasGearChannel: true, GearCode: 11, HasActiveAirDem: true, ActiveAirDem: limCode, HasIgnOffset: true, IgnOffset: 0.0, TargetMgC: 900, RPM: 3500,
 		})
 		if r.Accepted || r.RejectReason != RejectTorqueLimited {
 			t.Errorf("ActiveAirDem=%d = %+v, want TORQUE_LIMITED", limCode, r)
 		}
 	}
 
-	// Intentional AirCtrlCal.m_MaxAirTab clamp codes (52, 54, 55) must be ACCEPTED in gears 7, 8, 9, 11, 12, 13
-	for _, clampCode := range []int{52, 54, 55} {
+	// Code 50 with real knock (Ioff < -0.5°) MUST reject; code 50 with no knock (Ioff >= -0.5°) and codes 10, 20 MUST accept
+	r = gate.EvaluateSample(SampleGateInput{
+		HasGearChannel: true, GearCode: 11, HasActiveAirDem: true, ActiveAirDem: 50, HasIgnOffset: true, IgnOffset: -1.2, TargetMgC: 900, RPM: 3500,
+	})
+	if r.Accepted || r.RejectReason != RejectTorqueLimited {
+		t.Errorf("ActiveAirDem=50 with Ioff=-1.2 = %+v, want TORQUE_LIMITED", r)
+	}
+	for _, okCode := range []int{10, 20, 50} {
 		for _, gearCode := range []int{7, 8, 9, 11, 12, 13} {
 			r = gate.EvaluateSample(SampleGateInput{
-				HasGearChannel: true, GearCode: gearCode, HasActiveAirDem: true, ActiveAirDem: clampCode, TargetMgC: 660, RPM: 3000,
+				HasGearChannel: true, GearCode: gearCode, HasActiveAirDem: true, ActiveAirDem: okCode, HasIgnOffset: true, IgnOffset: 0.0, TargetMgC: 660, RPM: 3000,
 			})
 			if !r.Accepted {
-				t.Errorf("ActiveAirDem=%d gear=%d = %+v, want ACCEPTED", clampCode, gearCode, r)
+				t.Errorf("ActiveAirDem=%d (Ioff=0) gear=%d = %+v, want ACCEPTED", okCode, gearCode, r)
 			}
 		}
 	}
@@ -273,9 +289,9 @@ func TestGearAndTorqueGate(t *testing.T) {
 	}
 }
 
-// Test 3: AirCtrlCal.m_MaxAirTab ceiling clamp (32 bytes) and restore round-trip
-// with SRAM read-back verification (original_bin untouched).
-func TestMaxAirTabClampAndRestore(t *testing.T) {
+// Test 3: BstKnkCal.MaxAirmassAu + MaxAirmass ceiling clamp (512 bytes each)
+// and restore round-trip with SRAM read-back verification (original_bin untouched).
+func TestMaxAirmassClampAndRestore(t *testing.T) {
 	origBytes := []byte{0xAA, 0xBB, 0xCC, 0xDD}
 	fw := newFakeOpenT7FW()
 	writer := newFakeRAMWriter(0)
@@ -283,55 +299,54 @@ func TestMaxAirTabClampAndRestore(t *testing.T) {
 	s.sleepFn = func(time.Duration) {}
 
 	clamp := NewMaxAirClamp(s)
-	sym := fw.GetByName(MaxAirTabSymbol)
-	before := sym.Float64s()
-	if len(before) != 16 || sym.Length != 32 {
-		t.Fatalf("expected 16 elements (32 bytes), got %d elements (%d bytes)", len(before), sym.Length)
+	symAu := fw.GetByName(MaxAirmassAuSymbol)
+	symMan := fw.GetByName(MaxAirmassSymbol)
+	beforeAu := symAu.Float64s()
+	beforeMan := symMan.Float64s()
+	if len(beforeAu) != 256 || symAu.Length != 512 || len(beforeMan) != 256 || symMan.Length != 512 {
+		t.Fatalf("expected 256 elements (512 bytes) each")
 	}
 
-	// Clamp to 660 mg/c: writes [660, 660, ..., 660] (32 bytes) and verifies readback
-	if err := clamp.ClampMaxAirTab(660); err != nil {
-		t.Fatalf("ClampMaxAirTab(660): %v", err)
+	// Clamp to 660 mg/c: cells > 660 clamp to 660; knock-pullback cells (500) stay at 500
+	if err := clamp.ClampMaxAirmass(660); err != nil {
+		t.Fatalf("ClampMaxAirmass(660): %v", err)
 	}
 	if !clamp.IsModified() {
 		t.Fatal("expected clamp.IsModified() == true")
 	}
-
-	clamped := sym.Float64s()
-	for i, v := range clamped {
-		if v != 660 {
-			t.Errorf("clamped[%d] = %v, want 660", i, v)
+	for i, v := range symAu.Float64s() {
+		want := min(beforeAu[i], 660.0)
+		if v != want {
+			t.Fatalf("MaxAirmassAu[%d] = %v, want %v", i, v, want)
 		}
 	}
-	if gotRAM := writer.ram[sym.Address]; len(gotRAM) != 32 {
-		t.Fatalf("SRAM write len = %d, want 32", len(gotRAM))
-	}
-
-	// Raising ceiling above flash (e.g. 1600 mg/c) never raises above original 1450
-	if err := clamp.ClampMaxAirTab(1600); err != nil {
-		t.Fatalf("ClampMaxAirTab(1600): %v", err)
-	}
-	raised := sym.Float64s()
-	for i, v := range raised {
-		if v != 1450 {
-			t.Errorf("raised[%d] = %v, want 1450 (capped at flash)", i, v)
+	for i, v := range symMan.Float64s() {
+		want := min(beforeMan[i], 660.0)
+		if v != want {
+			t.Fatalf("MaxAirmass[%d] = %v, want %v", i, v, want)
 		}
 	}
+	if len(writer.ram[symAu.Address]) != 512 || len(writer.ram[symMan.Address]) != 512 {
+		t.Fatalf("expected 512-byte SRAM writes for both tables")
+	}
 
-	// Restore full original AirCtrlCal.m_MaxAirTab ([1450, ..., 1450])
-	if err := clamp.RestoreOriginalMaxAirTab(); err != nil {
-		t.Fatalf("RestoreOriginalMaxAirTab: %v", err)
+	// Restore original tables
+	if err := clamp.RestoreOriginalMaxAirmass(); err != nil {
+		t.Fatalf("RestoreOriginalMaxAirmass: %v", err)
 	}
 	if clamp.IsModified() {
 		t.Fatal("expected clamp.IsModified() == false after restore")
 	}
-	restored := sym.Float64s()
-	for i := range before {
-		if restored[i] != 1450 {
-			t.Errorf("restored[%d] = %v, want 1450", i, restored[i])
+	for i, v := range symAu.Float64s() {
+		if v != beforeAu[i] {
+			t.Fatalf("restored MaxAirmassAu[%d] = %v, want %v", i, v, beforeAu[i])
 		}
 	}
-	// original_bin must remain completely untouched
+	for i, v := range symMan.Float64s() {
+		if v != beforeMan[i] {
+			t.Fatalf("restored MaxAirmass[%d] = %v, want %v", i, v, beforeMan[i])
+		}
+	}
 	if !bytes.Equal(s.OriginalBin(), origBytes) {
 		t.Error("original_bin was mutated")
 	}
@@ -389,7 +404,7 @@ func TestKeyboardStepperZeroAutoAdvance(t *testing.T) {
 		t.Fatalf("after 1st Enter: state=%s clamped=%v", st.State, clampedTargets)
 	}
 
-	// Enter -> clamps AirCtrlCal.m_MaxAirTab & enters CAPTURE_PULL
+	// Enter -> clamps BstKnkCal.MaxAirmassAu/MaxAirmass & enters CAPTURE_PULL
 	st.HandleKey(KeyEnter)
 	if st.State != StateCapturePull || len(clampedTargets) != 1 || clampedTargets[0] != 600 {
 		t.Fatalf("after 2nd Enter: state=%s clamped=%v", st.State, clampedTargets)
@@ -440,7 +455,7 @@ func TestKeyboardStepperZeroAutoAdvance(t *testing.T) {
 			st.State, st.ColIdx, st.CurrentTargetMgC())
 	}
 
-	// Esc restores AirCtrlCal.m_MaxAirTab and disarms cleanly
+	// Esc restores BstKnkCal.MaxAirmassAu/MaxAirmass and disarms cleanly
 	st.HandleKey(KeyEscape)
 	if st.State != StateSelectColumn || !restoredOnEsc || st.PromptRestoreMaxAir {
 		t.Fatalf("after Esc: state=%s restored=%v promptRestore=%v", st.State, restoredOnEsc, st.PromptRestoreMaxAir)

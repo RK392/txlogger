@@ -108,9 +108,9 @@ func (st *Stepper) HandleKey(key KeyAction) string {
 		switch {
 		case wasMod && restoreErr != nil:
 			st.PromptRestoreMaxAir = true
-			st.LastMessage = fmt.Sprintf("Esc: Disarmed live writes. Failed to restore AirCtrlCal.m_MaxAirTab: %v", restoreErr)
+			st.LastMessage = fmt.Sprintf("Esc: Disarmed live writes. Failed to restore BstKnkCal.MaxAirmassAu/MaxAirmass: %v", restoreErr)
 		case wasMod:
-			st.LastMessage = "Esc: Restored original AirCtrlCal.m_MaxAirTab, disarmed live writes, and returned to SELECT_COLUMN."
+			st.LastMessage = "Esc: Restored original BstKnkCal.MaxAirmassAu/MaxAirmass, disarmed live writes, and returned to SELECT_COLUMN."
 		default:
 			st.LastMessage = "Esc: Disarmed live writes and returned to SELECT_COLUMN."
 		}
@@ -138,14 +138,14 @@ func (st *Stepper) handleEnter() string {
 	switch st.State {
 	case StateSelectColumn:
 		st.State = StateClampMaxAir
-		st.LastMessage = fmt.Sprintf("Column %.0f mg/c selected. Press [Enter] to clamp AirCtrlCal.m_MaxAirTab ceiling.", st.CurrentTargetMgC())
+		st.LastMessage = fmt.Sprintf("Column %.0f mg/c selected. Press [Enter] to clamp BstKnkCal.MaxAirmassAu ceiling.", st.CurrentTargetMgC())
 
 	case StateClampMaxAir:
 		target := st.CurrentTargetMgC()
 		if st.OnClampMaxAir != nil {
 			if err := st.OnClampMaxAir(target); err != nil {
 				st.LastUploadFailed = true
-				st.LastMessage = fmt.Sprintf("MaxAirTab clamp failed (UNSYNCED): %v — press [Enter] to retry or [Esc] to abort.", err)
+				st.LastMessage = fmt.Sprintf("MaxAirmass clamp failed (UNSYNCED): %v — press [Enter] to retry or [Esc] to abort.", err)
 				return st.LastMessage
 			}
 		}
@@ -154,7 +154,7 @@ func (st *Stepper) handleEnter() string {
 		if st.OnStartCapture != nil {
 			st.OnStartCapture(target)
 		}
-		st.LastMessage = fmt.Sprintf("AirCtrlCal.m_MaxAirTab clamped to <= %.0f mg/c. Capturing pull — press [Enter] when pull is complete.", target)
+		st.LastMessage = fmt.Sprintf("BstKnkCal.MaxAirmassAu/MaxAirmass clamped to <= %.0f mg/c. Capturing pull — press [Enter] when pull is complete.", target)
 
 	case StateCapturePull:
 		if st.OnFinishCapture != nil {
@@ -202,7 +202,7 @@ func (st *Stepper) handleRight() string {
 		if st.ColIdx+1 < len(st.Columns) {
 			st.ColIdx++
 			st.State = StateSelectColumn
-			st.LastMessage = fmt.Sprintf("Advanced to column %d/%d (%.0f mg/c). Press [Enter] to prepare MaxAirTab clamp.",
+			st.LastMessage = fmt.Sprintf("Advanced to column %d/%d (%.0f mg/c). Press [Enter] to prepare MaxAirmass clamp.",
 				st.ColIdx+1, len(st.Columns), st.CurrentTargetMgC())
 		} else {
 			st.State = StateSelectColumn
@@ -211,7 +211,7 @@ func (st *Stepper) handleRight() string {
 		}
 	case StateClampMaxAir:
 		st.State = StateCapturePull
-		st.LastMessage = "Moved to CAPTURE_PULL (without clamping MaxAirTab). Press [Enter] to finish capture."
+		st.LastMessage = "Moved to CAPTURE_PULL (without clamping MaxAirmass). Press [Enter] to finish capture."
 	case StateCapturePull:
 		if st.OnFinishCapture != nil {
 			st.OnFinishCapture(st.CurrentTargetMgC())

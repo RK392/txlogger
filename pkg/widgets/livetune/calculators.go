@@ -298,9 +298,9 @@ func ComputeLiveFuelProposal(
 			}
 		}
 
-		evalTarget := targetMgC
-		if evalTarget <= 0 {
-			evalTarget = s.MAF
+		evalMAF := s.MAF
+		if evalMAF <= 0 {
+			evalMAF = targetMgC
 		}
 		gr := gate.EvaluateSample(SampleGateInput{
 			HasGearChannel:  s.HasGear,
@@ -308,7 +308,9 @@ func ComputeLiveFuelProposal(
 			PrevGearCode:    prevGear,
 			HasActiveAirDem: s.HasActiveAirDem,
 			ActiveAirDem:    s.ActiveAirDem,
-			TargetMgC:       evalTarget,
+			HasIgnOffset:    !math.IsNaN(s.IgnOffset),
+			IgnOffset:       s.IgnOffset,
+			TargetMgC:       evalMAF,
 			RPM:             s.RPM,
 		})
 		prevGear = s.GearCode
@@ -326,9 +328,12 @@ func ComputeLiveFuelProposal(
 		}
 
 		// When targeting an open-loop column (> 600 mg/c), only include active
-		// open-loop pull samples so cruise/idle cells (<= 600 mg/c) are untouched.
+		// open-loop pull samples so cruise/idle cells (<= 600 mg/c) are untouched,
+		// while still capturing the full WOT sweep across 660..targetMgC.
 		if targetMgC > 600.0 {
-			if !isActivePullSample(s, targetMgC) || s.MAF <= 600.0 {
+			if s.MAF <= 600.0 || s.PedalOut < 20.0 ||
+				(s.HasVehicleSpeed && s.VehicleSpeed < 15.0) ||
+				(s.HasActiveAirDem && s.ActiveAirDem == 12) {
 				continue
 			}
 		}
@@ -477,9 +482,12 @@ func ComputeLiveBoostProposal(
 			prevGear = s.GearCode
 			continue
 		}
-		evalTarget := targetMgC
-		if evalTarget <= 0 {
-			evalTarget = s.BoostSetValue
+		evalMAF := s.MAF
+		if evalMAF <= 0 {
+			evalMAF = s.BoostSetValue
+		}
+		if evalMAF <= 0 {
+			evalMAF = targetMgC
 		}
 		gr := gate.EvaluateSample(SampleGateInput{
 			HasGearChannel:  s.HasGear,
@@ -487,7 +495,9 @@ func ComputeLiveBoostProposal(
 			PrevGearCode:    prevGear,
 			HasActiveAirDem: s.HasActiveAirDem,
 			ActiveAirDem:    s.ActiveAirDem,
-			TargetMgC:       evalTarget,
+			HasIgnOffset:    !math.IsNaN(s.IgnOffset),
+			IgnOffset:       s.IgnOffset,
+			TargetMgC:       evalMAF,
 			RPM:             s.RPM,
 		})
 		prevGear = s.GearCode

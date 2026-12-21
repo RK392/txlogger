@@ -89,7 +89,7 @@ func NewWidget(cfg WidgetConfig) *Widget {
 		session: cfg.Session,
 		clamp:   NewMaxAirClamp(cfg.Session),
 		gate:    LoadGearGateFromBin(cfg.Session.ShadowFW(), cfg.Settings),
-		stepper: NewStepper([]float64{660, 720, 780, 840, 900, 1050, 1300}),
+		stepper: NewStepper([]float64{660, 720, 780, 840, 900, 1050, 1400}),
 	}
 	w.liveSample.IgnOffset = 0
 	w.ExtendBaseWidget(w)
@@ -166,7 +166,7 @@ func (w *Widget) TypedKey(ev *fyne.KeyEvent) {
 }
 
 // Close unsubscribes from ebus, restores the canvas key handler, and restores
-// AirCtrlCal.m_MaxAirTab to SRAM if it was clamped during this session.
+// BstKnkCal.MaxAirmassAu / BstKnkCal.MaxAirmass to SRAM if clamped during this session.
 func (w *Widget) Close() {
 	if w.cfg.ParentWindow != nil {
 		if c := w.cfg.ParentWindow.Canvas(); c != nil {
@@ -180,11 +180,11 @@ func (w *Widget) Close() {
 	if w.clamp != nil && w.clamp.IsModified() {
 		w.refreshWriter()
 		w.session.Arm()
-		if err := w.clamp.RestoreOriginalMaxAirTab(); err != nil {
-			w.appendConsole("Failed to restore AirCtrlCal.m_MaxAirTab on close: " + err.Error())
+		if err := w.clamp.RestoreOriginalMaxAirmass(); err != nil {
+			w.appendConsole("Failed to restore BstKnkCal.MaxAirmassAu/MaxAirmass on close: " + err.Error())
 			w.promptRestoreMaxAirDialog()
 		} else {
-			w.appendConsole("Restored original AirCtrlCal.m_MaxAirTab to SRAM on close.")
+			w.appendConsole("Restored original BstKnkCal.MaxAirmassAu/MaxAirmass to SRAM on close.")
 		}
 	}
 }
@@ -213,7 +213,7 @@ func (w *Widget) wireStepperHooks() {
 	w.stepper.OnClampMaxAir = func(targetMgC float64) error {
 		w.refreshWriter()
 		w.session.Arm()
-		return w.clamp.ClampMaxAirTab(targetMgC)
+		return w.clamp.ClampMaxAirmass(targetMgC)
 	}
 	w.stepper.OnStartCapture = func(targetMgC float64) {
 		w.mu.Lock()
@@ -268,7 +268,7 @@ func (w *Widget) wireStepperHooks() {
 		if wasMod {
 			w.refreshWriter()
 			w.session.Arm()
-			restoreErr = w.clamp.RestoreOriginalMaxAirTab()
+			restoreErr = w.clamp.RestoreOriginalMaxAirmass()
 		}
 		w.session.Disarm()
 		return restoreErr, wasMod
@@ -290,18 +290,18 @@ func (w *Widget) promptRestoreMaxAirDialog() {
 		return
 	}
 	dialog.ShowConfirm(
-		"Restore Original MaxAirTab?",
-		"AirCtrlCal.m_MaxAirTab was clamped during this Live Tune session.\nRestore the original AirCtrlCal.m_MaxAirTab to SRAM now?",
+		"Restore Original MaxAirmass?",
+		"BstKnkCal.MaxAirmassAu / BstKnkCal.MaxAirmass were clamped during this Live Tune session.\nRestore the original tables to SRAM now?",
 		func(yes bool) {
 			if !yes {
 				return
 			}
 			w.refreshWriter()
 			w.session.Arm()
-			if err := w.clamp.RestoreOriginalMaxAirTab(); err != nil {
-				w.appendConsole("Failed to restore AirCtrlCal.m_MaxAirTab: " + err.Error())
+			if err := w.clamp.RestoreOriginalMaxAirmass(); err != nil {
+				w.appendConsole("Failed to restore BstKnkCal.MaxAirmassAu/MaxAirmass: " + err.Error())
 			} else {
-				w.appendConsole("Restored original AirCtrlCal.m_MaxAirTab to SRAM.")
+				w.appendConsole("Restored original BstKnkCal.MaxAirmassAu/MaxAirmass to SRAM.")
 			}
 			w.refreshUI()
 		},
@@ -402,7 +402,7 @@ func (w *Widget) buildUI() {
 		} else {
 			w.clamp.modified = false
 			w.clamp.clampedTarget = 0
-			w.appendConsole("Reverted all modified symbols in SRAM (including AirCtrlCal.m_MaxAirTab) back to original_bin.")
+			w.appendConsole("Reverted all modified symbols in SRAM (including BstKnkCal.MaxAirmassAu/MaxAirmass) back to original_bin.")
 		}
 		w.refreshUI()
 		w.focusSelf()
@@ -415,9 +415,9 @@ func (w *Widget) buildUI() {
 	})
 	saveShadowBtn.Importance = widget.HighImportance
 
-	// Airmass Ceiling Clamp panel (AirCtrlCal.m_MaxAirTab)
+	// Airmass Ceiling Clamp panel (BstKnkCal.MaxAirmassAu + BstKnkCal.MaxAirmass)
 	w.colsEntry = widget.NewEntry()
-	w.colsEntry.SetText("660, 720, 780, 840, 900, 1050, 1300")
+	w.colsEntry.SetText("660, 720, 780, 840, 900, 1050, 1400")
 	w.activeColLabel = widget.NewLabelWithStyle("Target: 660 mg/c (1/7)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
 	applyColsBtn := widget.NewButton("Set Sequence", func() {
@@ -455,31 +455,31 @@ func (w *Widget) buildUI() {
 		}
 		w.focusSelf()
 	})
-	clampNowBtn := widget.NewButtonWithIcon("Clamp MaxAirTab to Target", theme.UploadIcon(), func() {
+	clampNowBtn := widget.NewButtonWithIcon("Clamp MaxAirmass to Target", theme.UploadIcon(), func() {
 		w.refreshWriter()
 		w.session.Arm()
-		if err := w.clamp.ClampMaxAirTab(w.stepper.CurrentTargetMgC()); err != nil {
-			w.appendConsole("MaxAirTab clamp error: " + err.Error())
+		if err := w.clamp.ClampMaxAirmass(w.stepper.CurrentTargetMgC()); err != nil {
+			w.appendConsole("MaxAirmass clamp error: " + err.Error())
 		} else {
-			w.appendConsole(fmt.Sprintf("Clamped AirCtrlCal.m_MaxAirTab ceiling to <= %.0f mg/c (32-byte SRAM verified)", w.stepper.CurrentTargetMgC()))
+			w.appendConsole(fmt.Sprintf("Clamped BstKnkCal.MaxAirmassAu/MaxAirmass ceiling to <= %.0f mg/c (SRAM verified)", w.stepper.CurrentTargetMgC()))
 		}
 		w.refreshUI()
 		w.focusSelf()
 	})
-	restoreMaxAirBtn := widget.NewButtonWithIcon("Restore Original MaxAirTab", theme.ViewRefreshIcon(), func() {
+	restoreMaxAirBtn := widget.NewButtonWithIcon("Restore Original MaxAirmass", theme.ViewRefreshIcon(), func() {
 		w.refreshWriter()
 		w.session.Arm()
-		if err := w.clamp.RestoreOriginalMaxAirTab(); err != nil {
-			w.appendConsole("Restore MaxAirTab error: " + err.Error())
+		if err := w.clamp.RestoreOriginalMaxAirmass(); err != nil {
+			w.appendConsole("Restore MaxAirmass error: " + err.Error())
 		} else {
-			w.appendConsole("Restored original AirCtrlCal.m_MaxAirTab to SRAM (verified).")
+			w.appendConsole("Restored original BstKnkCal.MaxAirmassAu/MaxAirmass to SRAM (verified).")
 		}
 		w.refreshUI()
 		w.focusSelf()
 	})
 
 	clampPanel := container.NewVBox(
-		widget.NewLabelWithStyle("Airmass Ceiling Clamp (AirCtrlCal.m_MaxAirTab)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+		widget.NewLabelWithStyle("Airmass Ceiling Clamp (BstKnkCal.MaxAirmassAu)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		container.NewBorder(nil, nil, widget.NewLabel("Targets (mg/c):"),
 			container.NewHBox(applyColsBtn, fromFuelAxisBtn, fromBoostAxisBtn),
 			w.colsEntry,
@@ -689,6 +689,8 @@ func (w *Widget) refreshUI() {
 			GearCode:        ls.GearCode,
 			HasActiveAirDem: ls.HasActiveAirDem,
 			ActiveAirDem:    ls.ActiveAirDem,
+			HasIgnOffset:    !math.IsNaN(ls.IgnOffset),
+			IgnOffset:       ls.IgnOffset,
 			TargetMgC:       w.stepper.CurrentTargetMgC(),
 			RPM:             ls.RPM,
 		})

@@ -1,6 +1,6 @@
 // Package livetune implements an interactive, keyboard-driven Live Tune
 // (Boost & Fuel) workflow for Trionic 7 open binaries with SRAM writes,
-// shadow .bin mirroring, AirCtrlCal.m_MaxAirTab airmass ceiling clamping,
+// shadow .bin mirroring, BstKnkCal.MaxAirmassAu/MaxAirmass airmass ceiling clamping,
 // and gear/torque gating.
 package livetune
 
@@ -345,7 +345,7 @@ func (s *Session) VerifySRAMBytes(symbolName string, expected []byte) error {
 }
 
 // RevertAllToFlash writes the original flash bytes of every modified symbol
-// back to SRAM (including AirCtrlCal.m_MaxAirTab and boost adaptation flags).
+// back to SRAM (including BstKnkCal.MaxAirmassAu/MaxAirmass and boost adaptation flags).
 func (s *Session) RevertAllToFlash() error {
 	s.mu.Lock()
 	names := make([]string, 0, len(s.origSymBytes))

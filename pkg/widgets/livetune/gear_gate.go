@@ -61,42 +61,51 @@ func IsSlipTransition(prevCode, currCode int) bool {
 	}
 }
 
-// IsMaxAirClampLimiter reports whether an ECMStat.ST_ActiveAirDem code indicates
-// T7's intentional max-airmass ceiling clamp (AirCtrlCal.m_MaxAirTab / max air
-// limiter, codes 52, 54, 55), which must NOT trigger HOLD during pull capture.
-func IsMaxAirClampLimiter(activeAirDem int) bool {
+// IsActiveAirDemRejected reports whether an ECMStat.ST_ActiveAirDem code should
+// reject a pull sample in Live Tune.
+// Accepted during pulls:
+//   - 10: PedalMap
+//   - 20: Normal Engine Max Torque (TorqueCal.M_EngMaxAutTab WOT curve)
+//   - 50: BstKnkCal.MaxAirmassAu ceiling clamp when IgnProt.fi_Offset >= -0.5° (no knock)
+// Rejected:
+//   - 12: Idle
+//   - 21: TCM shift torque cut / traction control
+//   - 22–26, 29: Gearbox / stall / reverse / diff torque limits
+//   - 41: Deceleration
+//   - 50 with IgnProt.fi_Offset < -0.5°: real knock airmass cut
+//   - 61, 62: Tip-in / tip-out transient
+//   - 70: Fuel cut (FCut)
+func IsActiveAirDemRejected(activeAirDem int, ignOffset float64, hasIgnOffset bool) bool {
 	switch activeAirDem {
-	case 52, 54, 55:
-		return true
-	default:
+	case 10, 20:
 		return false
-	}
-}
-
-// IsTorqueOrGearboxLimiter reports whether an ECMStat.ST_ActiveAirDem code
-// indicates an unexpected torque, TCM, knock, tip-in/out, or FCut limiter in T7.
-// Intentional AirCtrlCal.m_MaxAirTab ceiling codes (52, 54, 55) return false.
-func IsTorqueOrGearboxLimiter(activeAirDem int) bool {
-	if IsMaxAirClampLimiter(activeAirDem) {
-		return false
-	}
-	switch activeAirDem {
-	case 20, // Max Engine Torque
-		21, // Traction Control / TCM Limit
+	case 50:
+		return hasIgnOffset && !math.IsNaN(ignOffset) && ignOffset < -0.5
+	case 12, // Idle
+		21, // TCM Shift Torque Cut / Traction Control
 		22, // Manual Gearbox Limit
 		23, // Automatic Gearbox Lim
 		24, // Stall Limit
 		25, // Special Mode
 		26, // Reverse Limit (Auto)
 		29, // Diff Prot (Automatic)
-		50, // Knock Airmass Limit
-		61, // Tip-In Airmass Limit
-		62, // Tip-Out Airmass Limit
+		41, // Decel
+		61, // Tip-In Transient
+		62, // Tip-Out Transient
 		70: // Fuel Cut (FCut)
 		return true
 	default:
 		return false
 	}
+}
+
+// IsTorqueOrGearboxLimiter checks activeAirDem without ignition offset context
+// (code 50 is treated as rejected unless IsActiveAirDemRejected is called with Ioff >= -0.5°).
+func IsTorqueOrGearboxLimiter(activeAirDem int) bool {
+	if activeAirDem == 50 {
+		return true
+	}
+	return IsActiveAirDemRejected(activeAirDem, 0, false)
 }
 
 // GateDecision represents the result of evaluating a sample or pull.
@@ -229,13 +238,15 @@ func (g GearGateConfig) LockupCeilingNm(rpm float64) float64 {
 
 // SampleGateInput contains the per-sample signals needed by EvaluateSample.
 type SampleGateInput struct {
-	HasGearChannel bool
-	GearCode       int
-	PrevGearCode   int
+	HasGearChannel  bool
+	GearCode        int
+	PrevGearCode    int
 	HasActiveAirDem bool
-	ActiveAirDem   int
-	TargetMgC      float64
-	RPM            float64
+	ActiveAirDem    int
+	HasIgnOffset    bool
+	IgnOffset       float64
+	TargetMgC       float64
+	RPM             float64
 }
 
 // SampleGateResult reports acceptance, status pill, reason, and torque numbers.
@@ -252,9 +263,10 @@ type SampleGateResult struct {
 func (g GearGateConfig) EvaluateSample(in SampleGateInput) SampleGateResult {
 	estNm := g.EstimateTorqueNm(in.TargetMgC, in.RPM)
 
-	// Secondary limiter check: ECMStat.ST_ActiveAirDem torque/gearbox limiter
-	// rejects the sample regardless of gear so fuel/boost never fit against clipped m_Request.
-	if in.HasActiveAirDem && IsTorqueOrGearboxLimiter(in.ActiveAirDem) {
+	// Secondary limiter check: reject unexpected ECMStat.ST_ActiveAirDem limiters
+	// (12 idle, 21 TCM, 41 decel, 50 with Ioff < -0.5° knock cut, 61/62 tip-in/out, 70 FCut),
+	// while accepting 10 (PedalMap), 20 (normal WOT Engine Max Torque), and clamped 50 (Ioff >= -0.5°).
+	if in.HasActiveAirDem && IsActiveAirDemRejected(in.ActiveAirDem, in.IgnOffset, in.HasIgnOffset) {
 		return SampleGateResult{
 			Accepted:     false,
 			Decision:     GateHoldTorqueLim,
