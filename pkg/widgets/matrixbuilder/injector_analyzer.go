@@ -8,6 +8,7 @@ import (
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
+	"fyne.io/fyne/v2/dialog"
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 )
@@ -42,6 +43,7 @@ type VoltageBinStat struct {
 	HighV            float64
 	CenterV          float64
 	Count            int
+	MedianMAF        float64 // mg/c (used to detect idle-load vs voltage confounding)
 	MedianLambdaInt  float64 // %
 	SuggestedDeltaDT float64 // us
 }
@@ -62,16 +64,25 @@ type InjectorAnalysisResult struct {
 	ValidRowsStepA int
 	BinsStepA      []InjectorBinStat
 
-	CurrentIC       float64
-	SuggestedIC     float64
-	CurrentDTAtVRef float64
-	SuggestedDT     float64
-	DeltaDT         float64
-	RegressionOK    bool
-	RegressionNote  string
+	CurrentIC        float64
+	SuggestedIC      float64
+	CurrentDTAtVRef  float64
+	SuggestedDT      float64
+	DeltaDT          float64
+	RMSBeforePct     float64
+	RMSAfterPct      float64
+	LowPWBeforePct   float64
+	LowPWAfterPct    float64
+	RegressionOK     bool
+	ApplyRecommended bool
+	Warning          string
+	RegressionNote   string
 
 	ValidRowsStepB     int
 	VoltageBins        []VoltageBinStat
+	VoltageSlopeUsPerV float64
+	VoltageSlopeUsed   bool
+	VoltageSlopeNote   string
 	UpdatedBattCorrTab []float64
 }
 
@@ -120,6 +131,7 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 	numVBins := int(math.Round((vMax - vMin) / vStep))
 	vLamInt := make([][]float64, numVBins)
 	vDeltaDT := make([][]float64, numVBins)
+	vMAF := make([][]float64, numVBins)
 
 	for _, f := range cfg.Files {
 		if f.N == 0 {
@@ -241,6 +253,7 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 					vi := int((volts - vMin) / vStep)
 					if vi >= 0 && vi < numVBins {
 						vLamInt[vi] = append(vLamInt[vi], lamInt[i])
+						vMAF[vi] = append(vMAF[vi], mVal)
 						// Suggested dead-time delta in us from closed-loop trim %
 						pwEff := math.Max(pwVal-dtV, 0)
 						vDeltaDT[vi] = append(vDeltaDT[vi], pwEff*(lamInt[i]/100.0))
@@ -251,8 +264,10 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 		}
 	}
 
-	// Build Step A bin medians and run OLS Y = m*X + b
-	var regX, regY []float64
+	// Build Step A bin medians and run sqrt(n)-weighted regression Y = m*X + b
+	// so multi-load bins stay balanced without letting small high-leverage tail
+	// bins hijack the slope and dead-time intercept.
+	var regX, regY, regW []float64
 	res.BinsStepA = make([]InjectorBinStat, 0, numBins)
 	for b := 0; b < numBins; b++ {
 		st := InjectorBinStat{
@@ -265,21 +280,25 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 			st.MedianY = medianFloat64(binYs[b])
 			regX = append(regX, st.MedianX)
 			regY = append(regY, st.MedianY)
+			regW = append(regW, math.Sqrt(float64(st.Count)))
 		}
 		res.BinsStepA = append(res.BinsStepA, st)
 	}
 
 	if len(regX) >= 2 {
-		m, b, ok := linearRegression(regX, regY)
+		m, b, ok := weightedLinearRegression(regX, regY, regW)
 		if ok && m > 0 {
 			res.SuggestedIC = 60.0 / m
 			res.SuggestedDT = b
 			res.DeltaDT = b - dtRef
 			res.RegressionOK = true
-			res.RegressionNote = fmt.Sprintf("Fitted across %d valid bins (%d rows)", len(regX), res.ValidRowsStepA)
+			res.RegressionNote = fmt.Sprintf("Weighted fit across %d valid bins (%d rows)", len(regX), res.ValidRowsStepA)
 
-			// Compute per-bin residual % before vs after
+			// Compute per-bin residual % before vs after and weighted RMS diagnostics
 			curSlope := 60.0 / cfg.Model.InjectorConst
+			var sumW, sumSqBef, sumSqAft float64
+			var lowW, lowSqBef, lowSqAft float64
+			validSeen := 0
 			for i := range res.BinsStepA {
 				st := &res.BinsStepA[i]
 				if st.Count < minPerBin || st.MedianY == 0 {
@@ -289,6 +308,41 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 				predAfter := b + m*st.MedianX
 				st.ResidualBeforePc = ((st.MedianY - predBefore) / st.MedianY) * 100.0
 				st.ResidualAfterPc = ((st.MedianY - predAfter) / st.MedianY) * 100.0
+				w := math.Sqrt(float64(st.Count))
+				sumW += w
+				sumSqBef += w * st.ResidualBeforePc * st.ResidualBeforePc
+				sumSqAft += w * st.ResidualAfterPc * st.ResidualAfterPc
+				if validSeen < 2 {
+					lowW += w
+					lowSqBef += w * st.ResidualBeforePc * st.ResidualBeforePc
+					lowSqAft += w * st.ResidualAfterPc * st.ResidualAfterPc
+				}
+				validSeen++
+			}
+			if sumW > 0 {
+				res.RMSBeforePct = math.Sqrt(sumSqBef / sumW)
+				res.RMSAfterPct = math.Sqrt(sumSqAft / sumW)
+			}
+			if lowW > 0 {
+				res.LowPWBeforePct = math.Sqrt(lowSqBef / lowW)
+				res.LowPWAfterPct = math.Sqrt(lowSqAft / lowW)
+			}
+
+			// Guardrails: only recommend applying when current injector calibration
+			// actually has a meaningful systematic error (>= 2% weighted RMS) AND
+			// the new fit clearly reduces error without worsening low-PW bins.
+			switch {
+			case res.RMSBeforePct < 2.0:
+				res.ApplyRecommended = false
+				res.Warning = fmt.Sprintf("Current IC & BattCorrTab are already within ±2%% (weighted RMS %.2f%%) — keep current injector data and tune BFuelCal.Map instead", res.RMSBeforePct)
+			case res.LowPWAfterPct > res.LowPWBeforePct+0.35 && res.LowPWAfterPct > 1.0:
+				res.ApplyRecommended = false
+				res.Warning = fmt.Sprintf("Fit worsened low-PW bins (%.2f%% -> %.2f%% RMS) — do not apply; tune BFuelCal.Map instead", res.LowPWBeforePct, res.LowPWAfterPct)
+			case res.RMSAfterPct >= res.RMSBeforePct*0.85:
+				res.ApplyRecommended = false
+				res.Warning = fmt.Sprintf("Fit did not meaningfully improve residuals (RMS %.2f%% -> %.2f%%) — error is likely BFuelCal.Map/MAF nonlinearity rather than IC/DT", res.RMSBeforePct, res.RMSAfterPct)
+			default:
+				res.ApplyRecommended = true
 			}
 		} else {
 			res.RegressionNote = "Regression failed (non-positive slope)"
@@ -299,7 +353,11 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 
 	// Build Step B voltage bins
 	res.VoltageBins = make([]VoltageBinStat, 0, numVBins)
-	var vBinCenters, vBinDeltas []float64
+	var vBinCenters, vBinDeltas, vBinWeights []float64
+	vObsMin := math.Inf(1)
+	vObsMax := math.Inf(-1)
+	mafMin := math.Inf(1)
+	mafMax := math.Inf(-1)
 	for vi := 0; vi < numVBins; vi++ {
 		lo := vMin + float64(vi)*vStep
 		hi := lo + vStep
@@ -311,27 +369,68 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 			Count:   len(vLamInt[vi]),
 		}
 		if st.Count > 0 {
+			st.MedianMAF = medianFloat64(vMAF[vi])
 			st.MedianLambdaInt = medianFloat64(vLamInt[vi])
 			st.SuggestedDeltaDT = medianFloat64(vDeltaDT[vi])
 			if st.Count >= minPerBin {
 				vBinCenters = append(vBinCenters, st.CenterV)
 				vBinDeltas = append(vBinDeltas, st.SuggestedDeltaDT)
+				vBinWeights = append(vBinWeights, math.Sqrt(float64(st.Count)))
+				if st.LowV < vObsMin {
+					vObsMin = st.LowV
+				}
+				if st.HighV > vObsMax {
+					vObsMax = st.HighV
+				}
+				if st.MedianMAF < mafMin {
+					mafMin = st.MedianMAF
+				}
+				if st.MedianMAF > mafMax {
+					mafMax = st.MedianMAF
+				}
 			}
 		}
 		res.VoltageBins = append(res.VoltageBins, st)
 	}
 
-	// Build UpdatedBattCorrTab by shifting by Step A DeltaDT (and optional voltage slope)
+	// Evaluate Step B voltage slope with strict confounding and range guards:
+	// - Require >= 2 valid bins spanning >= 0.6 V.
+	// - Reject if median MAF shifts > 25 mg/c across voltage bins (idle-load confounding).
+	// - Never extrapolate linear slope outside the observed voltage band [vObsMin-0.2, vObsMax+0.2].
+	var vSlope float64
+	switch {
+	case len(vBinCenters) < 2:
+		res.VoltageSlopeNote = fmt.Sprintf("Voltage slope not applied (need >= 2 bins with >= %d rows)", minPerBin)
+	case (vObsMax - vObsMin) < 0.6-1e-9:
+		res.VoltageSlopeNote = fmt.Sprintf("Voltage slope not applied (observed span %.1f–%.1f V < 0.6 V)", vObsMin, vObsMax)
+	case (mafMax - mafMin) > 25.0:
+		res.VoltageSlopeNote = fmt.Sprintf("Voltage slope skipped: median MAF shifted %.0f mg/c (%.0f–%.0f mg/c) across voltage bins — hold constant load/RPM while toggling electrical loads to measure dead-time slope",
+			mafMax-mafMin, mafMin, mafMax)
+	default:
+		if slope, _, ok := weightedLinearRegression(vBinCenters, vBinDeltas, vBinWeights); ok {
+			vSlope = slope
+			res.VoltageSlopeUsPerV = slope
+			res.VoltageSlopeUsed = true
+			res.VoltageSlopeNote = fmt.Sprintf("Applied weighted voltage slope (%+.1f us/V) strictly inside observed %.1f–%.1f V band (cranking voltages untouched)",
+				slope, vObsMin, vObsMax)
+		} else {
+			res.VoltageSlopeNote = "Voltage slope regression unavailable"
+		}
+	}
+
+	// Build UpdatedBattCorrTab by shifting by Step A DeltaDT and applying the
+	// validated Step B voltage slope ONLY inside the observed U_Batt window
+	// (never extrapolating linearly down to low cranking voltages).
 	res.UpdatedBattCorrTab = make([]float64, len(cfg.Model.BattCorrTab))
 	for i, cur := range cfg.Model.BattCorrTab {
 		adj := cur
 		if res.RegressionOK {
 			adj += res.DeltaDT
 		}
-		// If we have >=2 voltage bins with enough data, apply relative slope correction around V_ref
-		if len(vBinCenters) >= 2 {
-			if slope, _, ok := linearRegression(vBinCenters, vBinDeltas); ok {
-				adj += slope * (cfg.Model.BattCorrSP[i] - vRef)
+		if res.VoltageSlopeUsed && i < len(cfg.Model.BattCorrSP) {
+			spV := cfg.Model.BattCorrSP[i]
+			if spV >= vObsMin-0.2 && spV <= vObsMax+0.2 {
+				adj += vSlope * (spV - vRef)
 			}
 		}
 		if adj < 0 {
@@ -341,6 +440,36 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 	}
 
 	return res
+}
+
+// weightedLinearRegression fits y = m*x + b via weighted least squares.
+func weightedLinearRegression(xs, ys, ws []float64) (m, b float64, ok bool) {
+	n := len(xs)
+	if n < 2 || len(ys) != n || len(ws) != n {
+		return 0, 0, false
+	}
+	var sumW, sumWX, sumWY, sumWXX, sumWXY float64
+	for i := 0; i < n; i++ {
+		w := ws[i]
+		if w <= 0 {
+			continue
+		}
+		sumW += w
+		sumWX += w * xs[i]
+		sumWY += w * ys[i]
+		sumWXX += w * xs[i] * xs[i]
+		sumWXY += w * xs[i] * ys[i]
+	}
+	if sumW <= 0 {
+		return 0, 0, false
+	}
+	denom := sumW*sumWXX - sumWX*sumWX
+	if math.Abs(denom) < 1e-12 {
+		return 0, 0, false
+	}
+	m = (sumW*sumWXY - sumWX*sumWY) / denom
+	b = (sumWY - m*sumWX) / sumW
+	return m, b, true
 }
 
 // SerializeTxlogger1DString formats a 1D table into txlogger's native
@@ -643,10 +772,15 @@ func (w *InjectorAnalyzerWidget) Recalculate() {
 	w.lastResult = res
 
 	if res.RegressionOK {
-		w.summaryLabel.SetText(fmt.Sprintf(
-			"InjectorConst: %.1f -> %.1f g/min | DT @ %.1fV: %.0f -> %.0f us (Delta DT: %+.0f us) | %s",
-			res.CurrentIC, res.SuggestedIC, vRef, res.CurrentDTAtVRef, res.SuggestedDT, res.DeltaDT, res.RegressionNote,
-		))
+		summary := fmt.Sprintf(
+			"InjectorConst: %.1f -> %.1f g/min | DT @ %.1fV: %.0f -> %.0f us (Delta DT: %+.0f us) | RMS: %.2f%% -> %.2f%% (Low-PW: %.2f%% -> %.2f%%) | %s",
+			res.CurrentIC, res.SuggestedIC, vRef, res.CurrentDTAtVRef, res.SuggestedDT, res.DeltaDT,
+			res.RMSBeforePct, res.RMSAfterPct, res.LowPWBeforePct, res.LowPWAfterPct, res.RegressionNote,
+		)
+		if res.Warning != "" {
+			summary += "\n⚠ " + res.Warning
+		}
+		w.summaryLabel.SetText(summary)
 	} else {
 		w.summaryLabel.SetText(fmt.Sprintf(
 			"Current IC: %.1f g/min | DT @ %.1fV: %.0f us | %s",
@@ -667,14 +801,18 @@ func (w *InjectorAnalyzerWidget) Recalculate() {
 	w.stepAText.SetText(sbA.String())
 
 	var sbB strings.Builder
-	sbB.WriteString(fmt.Sprintf("%-13s %6s %16s %18s\n", "U_Batt (V)", "n", "Med LambdaInt %", "Suggested dDT (us)"))
+	sbB.WriteString(fmt.Sprintf("%-13s %6s %10s %16s %18s\n", "U_Batt (V)", "n", "Med MAF", "Med LambdaInt %", "Suggested dDT (us)"))
 	for _, vb := range res.VoltageBins {
 		if vb.Count == 0 {
-			sbB.WriteString(fmt.Sprintf("%4.1f - %-6.1f %6d %16s %18s\n", vb.LowV, vb.HighV, 0, "-", "-"))
+			sbB.WriteString(fmt.Sprintf("%4.1f - %-6.1f %6d %10s %16s %18s\n", vb.LowV, vb.HighV, 0, "-", "-", "-"))
 			continue
 		}
-		sbB.WriteString(fmt.Sprintf("%4.1f - %-6.1f %6d %+15.2f%% %+17.1f\n",
-			vb.LowV, vb.HighV, vb.Count, vb.MedianLambdaInt, vb.SuggestedDeltaDT))
+		sbB.WriteString(fmt.Sprintf("%4.1f - %-6.1f %6d %10.0f %+15.2f%% %+17.1f\n",
+			vb.LowV, vb.HighV, vb.Count, vb.MedianMAF, vb.MedianLambdaInt, vb.SuggestedDeltaDT))
+	}
+	if res.VoltageSlopeNote != "" {
+		sbB.WriteString("\n")
+		sbB.WriteString(res.VoltageSlopeNote)
 	}
 	if len(res.UpdatedBattCorrTab) > 0 {
 		sbB.WriteString("\nUpdated BattCorrTab (us): ")
@@ -693,20 +831,41 @@ func (w *InjectorAnalyzerWidget) applyToBin() {
 		w.statusLabel.SetText("Cannot apply: regression did not produce a valid fit")
 		return
 	}
-	newIC := math.Round(w.lastResult.SuggestedIC)
-	if err := acc.UpdateSymbolFloat64s("InjCorrCal.InjectorConst", []float64{newIC}); err != nil {
-		w.statusLabel.SetText("Error updating InjectorConst: " + err.Error())
-		return
-	}
-	if len(w.lastResult.UpdatedBattCorrTab) > 0 {
-		if err := acc.UpdateSymbolFloat64s("InjCorrCal.BattCorrTab", w.lastResult.UpdatedBattCorrTab); err != nil {
-			w.statusLabel.SetText("Error updating BattCorrTab: " + err.Error())
+	doApply := func() {
+		newIC := math.Round(w.lastResult.SuggestedIC)
+		if err := acc.UpdateSymbolFloat64s("InjCorrCal.InjectorConst", []float64{newIC}); err != nil {
+			w.statusLabel.SetText("Error updating InjectorConst: " + err.Error())
 			return
 		}
+		if len(w.lastResult.UpdatedBattCorrTab) > 0 {
+			if err := acc.UpdateSymbolFloat64s("InjCorrCal.BattCorrTab", w.lastResult.UpdatedBattCorrTab); err != nil {
+				w.statusLabel.SetText("Error updating BattCorrTab: " + err.Error())
+				return
+			}
+		}
+		w.icEntry.SetText(strconv.FormatFloat(newIC, 'f', 0, 64))
+		w.battTabEntry.SetText(formatFloatSlice(w.lastResult.UpdatedBattCorrTab, 0))
+		w.statusLabel.SetText(fmt.Sprintf("Applied InjectorConst=%.0f and updated BattCorrTab to loaded binary", newIC))
 	}
-	w.icEntry.SetText(strconv.FormatFloat(newIC, 'f', 0, 64))
-	w.battTabEntry.SetText(formatFloatSlice(w.lastResult.UpdatedBattCorrTab, 0))
-	w.statusLabel.SetText(fmt.Sprintf("Applied InjectorConst=%.0f and updated BattCorrTab to loaded binary", newIC))
+
+	if !w.lastResult.ApplyRecommended && w.lastResult.Warning != "" {
+		if app := fyne.CurrentApp(); app != nil && app.Driver() != nil {
+			if wins := app.Driver().AllWindows(); len(wins) > 0 {
+				dialog.ShowConfirm(
+					"Apply Not Recommended",
+					w.lastResult.Warning+"\n\nApply these InjectorConst / BattCorrTab changes anyway?",
+					func(yes bool) {
+						if yes {
+							doApply()
+						}
+					},
+					wins[0],
+				)
+				return
+			}
+		}
+	}
+	doApply()
 }
 
 func formatFloatSlice(vals []float64, prec int) string {

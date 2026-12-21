@@ -557,3 +557,137 @@ func TestEU0DF25OLambdaStatusGatesAndMulFuelAdapt(t *testing.T) {
 			injRes.ValidRowsStepA, injRes.ValidRowsStepB)
 	}
 }
+
+// TestAnalyzeInjectorsGuardrailsAndNoCrankingExtrapolation verifies:
+//  1. When injectors are already dialed in (< 2% RMS) and a small high-load tail
+//     bin has a slight wideband offset, sqrt(n) weighting resists leverage and
+//     ApplyRecommended is false with an explicit warning.
+//  2. Step B skips voltage slope when median MAF shifts > 25 mg/c across voltage
+//     bins (idle-load confounding).
+//  3. When Step B voltage slope IS valid (constant MAF across 12.8-14.0 V), it
+//     only modifies BattCorrSP points inside the observed voltage band and NEVER
+//     extrapolates linearly down to cranking voltages (5.0-11.0 V).
+func TestAnalyzeInjectorsGuardrailsAndNoCrankingExtrapolation(t *testing.T) {
+	sp := []float64{5.0, 8.0, 10.0, 12.0, 13.0, 14.0, 16.0}
+	tab := []float64{2242, 1666, 1150, 815, 731, 578, 519}
+	model := InjectorModel{
+		InjectorConst: 419.0,
+		BattCorrSP:    sp,
+		BattCorrTab:   tab,
+		AirXSP:        []float64{100, 600},
+		RpmYSP:        []float64{800, 3000},
+		BFuelMap:      []float64{1.0, 1.0, 1.0, 1.0},
+		EthanolPct:    6.9,
+	}
+	cfg := DefaultTuningSettings()
+	cfg.EnableWidebandLagShift = false
+
+	// Case 1: Already dialed-in injectors (~0.5% error) with noisy small high-load tail
+	// AND idle-load confounding across voltage bins (190 mg/c @ 13.3 V vs 135 mg/c @ 13.7 V).
+	var times, maf, rpm, tInj, uBatt, lamExt, lamInt, tEng, tAir []float64
+	ts := 0.0
+	addRows := func(count int, mVal, volts, lam, lint float64) {
+		pw := model.PredictedBasePW(mVal, 1500, volts) / lam
+		for k := 0; k < count; k++ {
+			times = append(times, ts)
+			maf = append(maf, mVal)
+			rpm = append(rpm, 1500)
+			tInj = append(tInj, pw)
+			uBatt = append(uBatt, volts*10.0)
+			lamExt = append(lamExt, lam)
+			lamInt = append(lamInt, lint)
+			tEng = append(tEng, 88)
+			tAir = append(tAir, 25)
+			ts += 0.1
+		}
+	}
+	addRows(2000, 135, 13.7, 1.005, +1.5) // idle Park @ 13.7V
+	addRows(2000, 190, 13.3, 1.000, +0.3) // idle Drive @ 13.3V (55 mg/c MAF shift!)
+	addRows(500, 350, 13.5, 1.005, +0.5)
+	addRows(30, 555, 13.4, 0.980, -0.1)   // small noisy tail bin
+
+	res1 := AnalyzeInjectors(InjectorAnalysisConfig{
+		Files: []LogFileData{{
+			Name: "dialed_in.csv", Times: times, N: len(times),
+			Series: map[string][]float64{
+				"MAF.m_AirInlet":        maf,
+				"ActualIn.n_Engine":     rpm,
+				"BFuelProt.t_InjActual": tInj,
+				"ActualIn.U_Batt":       uBatt,
+				"Lambda.External":       lamExt,
+				"Lambda.LambdaInt":      lamInt,
+				"ActualIn.T_Engine":     tEng,
+				"ActualIn.T_AirInlet":   tAir,
+			},
+		}},
+		Model: model, Settings: cfg, VRef: 13.6, NumBins: 9, MinPerBin: 15,
+	})
+	if !res1.RegressionOK {
+		t.Fatalf("expected RegressionOK=true, got false: %s", res1.RegressionNote)
+	}
+	if res1.ApplyRecommended {
+		t.Fatalf("expected ApplyRecommended=false when RMSBefore=%.2f%% < 2%%", res1.RMSBeforePct)
+	}
+	if res1.Warning == "" {
+		t.Error("expected non-empty warning when ApplyRecommended=false")
+	}
+	if res1.VoltageSlopeUsed {
+		t.Fatalf("expected VoltageSlopeUsed=false when MAF shifted 55 mg/c across voltage bins, got slope=%.1f", res1.VoltageSlopeUsPerV)
+	}
+
+	// Case 2: Stationary constant-MAF voltage sweep (12.9 V .. 13.9 V at fixed 180 mg/c)
+	// with genuine dead-time slope error (+60 us/V). Cranking 5.0V/8.0V/10.0V must NOT
+	// receive linear slope extrapolation!
+	times, maf, rpm, tInj, uBatt, lamExt, lamInt, tEng, tAir = nil, nil, nil, nil, nil, nil, nil, nil, nil
+	ts = 0
+	for _, vp := range []struct {
+		v    float64
+		lint float64
+	}{
+		{12.9, -2.5},
+		{13.1, -1.5},
+		{13.3, -0.5},
+		{13.5, +0.5},
+		{13.7, +1.5},
+		{13.9, +2.5},
+	} {
+		addRows(40, 180, vp.v, 1.00, vp.lint)
+	}
+	// Also add a second MAF bin so Step A regression succeeds with ~0 DeltaDT
+	addRows(40, 420, 13.6, 1.00, 0.0)
+
+	res2 := AnalyzeInjectors(InjectorAnalysisConfig{
+		Files: []LogFileData{{
+			Name: "volt_sweep.csv", Times: times, N: len(times),
+			Series: map[string][]float64{
+				"MAF.m_AirInlet":        maf,
+				"ActualIn.n_Engine":     rpm,
+				"BFuelProt.t_InjActual": tInj,
+				"ActualIn.U_Batt":       uBatt,
+				"Lambda.External":       lamExt,
+				"Lambda.LambdaInt":      lamInt,
+				"ActualIn.T_Engine":     tEng,
+				"ActualIn.T_AirInlet":   tAir,
+			},
+		}},
+		Model: model, Settings: cfg, VRef: 13.6, NumBins: 9, MinPerBin: 15,
+	})
+	if !res2.VoltageSlopeUsed {
+		t.Fatalf("expected VoltageSlopeUsed=true for constant-MAF voltage sweep; note=%q", res2.VoltageSlopeNote)
+	}
+	if res2.VoltageSlopeUsPerV <= 10.0 {
+		t.Fatalf("expected positive voltage slope, got %.2f us/V", res2.VoltageSlopeUsPerV)
+	}
+	// Cranking voltages (5.0 V, 8.0 V, 10.0 V) are far outside [12.8..14.0 V]:
+	// they must ONLY receive flat Step A DeltaDT (not slope * (5.0 - 13.6)!).
+	want5V := math.Round(tab[0] + res2.DeltaDT)
+	if math.Abs(res2.UpdatedBattCorrTab[0]-want5V) > 1.0 {
+		t.Errorf("UpdatedBattCorrTab[5.0V] = %.0f, want %.0f (cranking voltage must NOT get linear slope extrapolation)",
+			res2.UpdatedBattCorrTab[0], want5V)
+	}
+	// Inside observed band (13.0 V and 14.0 V), slope MUST be applied.
+	want13V := math.Round(tab[4] + res2.DeltaDT + res2.VoltageSlopeUsPerV*(13.0-13.6))
+	if math.Abs(res2.UpdatedBattCorrTab[4]-want13V) > 1.0 {
+		t.Errorf("UpdatedBattCorrTab[13.0V] = %.0f, want %.0f", res2.UpdatedBattCorrTab[4], want13V)
+	}
+}
