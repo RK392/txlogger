@@ -665,7 +665,8 @@ func (w *InjectorAnalyzerWidget) Recalculate() {
 			vb.LowV, vb.HighV, vb.Count, vb.MedianLambdaInt, vb.SuggestedDeltaDT))
 	}
 	if len(res.UpdatedBattCorrTab) > 0 {
-		sbB.WriteString("\nUpdated BattCorrTab (us): " + formatFloatSlice(res.UpdatedBattCorrTab, 0))
+		sbB.WriteString("\nUpdated BattCorrTab (us): ")
+		sbB.WriteString(formatFloatSlice(res.UpdatedBattCorrTab, 0))
 	}
 	w.stepBText.SetText(sbB.String())
 }
