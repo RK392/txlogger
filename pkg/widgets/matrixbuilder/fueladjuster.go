@@ -125,6 +125,56 @@ func loadE85AFRCalibration(updater FuelUpdater) (afrE00, afrE85 float64) {
 	return afrE00, afrE85
 }
 
+// AutoTargetLambdaForAxes computes a fuel-invariant RON95/flex target lambda
+// grid anchored to the binary's actual airmass (xAxis) and RPM (yAxis) axes.
+// Closed-loop cells (closedLoopMask[idx] == true) target 1.000 lambda; open-loop
+// cells taper smoothly across airmass:
+//   <=600: 1.00, 660: 0.91, 720: 0.89, 780: 0.87, 840: 0.85,
+//   900: 0.83, 1050: 0.80, 1400+: 0.78.
+func AutoTargetLambdaForAxes(xAxis, yAxis []float64, closedLoopMask []bool) []float64 {
+	airBP := []float64{600, 660, 720, 780, 840, 900, 1050, 1400}
+	lamBP := []float64{1.00, 0.91, 0.89, 0.87, 0.85, 0.83, 0.80, 0.78}
+
+	cols, rows := len(xAxis), len(yAxis)
+	out := make([]float64, cols*rows)
+	for r := 0; r < rows; r++ {
+		for c := 0; c < cols; c++ {
+			idx := r*cols + c
+			if idx < len(closedLoopMask) && closedLoopMask[idx] {
+				out[idx] = 1.000
+				continue
+			}
+			lam := Lookup1D(airBP, lamBP, xAxis[c])
+			out[idx] = math.Round(lam*1000) / 1000
+		}
+	}
+	return out
+}
+
+// BinTargetLambda returns 1 / BFuelCal.Map per cell (clamped to [0.65, 1.05]),
+// with closed-loop cells pinned to 1.000 lambda.
+func BinTargetLambda(baseFuel []float64, closedLoopMask []bool) []float64 {
+	out := make([]float64, len(baseFuel))
+	for i, bf := range baseFuel {
+		if i < len(closedLoopMask) && closedLoopMask[i] {
+			out[i] = 1.000
+			continue
+		}
+		if bf <= 0 {
+			out[i] = 1.000
+			continue
+		}
+		lam := 1.0 / bf
+		if lam < 0.65 {
+			lam = 0.65
+		} else if lam > 1.05 {
+			lam = 1.05
+		}
+		out[i] = math.Round(lam*1000) / 1000
+	}
+	return out
+}
+
 // GetDefaultTargetAFR returns a copy of the hardcoded Target AFR map scaled for the given ethanol percentage (2 decimal points).
 func GetDefaultTargetAFR(ethanolPct float64) []float64 {
 	stoich := EthanolStoichAFR(ethanolPct)
@@ -467,11 +517,13 @@ type FuelAdjusterWidget struct {
 	afrE00         float64
 	afrE85         float64
 	smoothing      float64
-	isLambda       bool   // false = Target AFR mode, true = Target Lambda mode
+	targetMode     string // "Target AFR", "Target Lambda", "Match Bin Target (1 / BFuelCal.Map)"
 	targetMapMode  string // "Auto", "BFuelCal.Map", "BFuelCal.StartMap"
 
-	targetAFR    []float64 // base target AFR values (petrol 14.70 base)
-	targetLambda []float64 // normalized target lambda values
+	xAxis        []float64 // active BFuelCal.AirXSP from loaded binary (or DefaultAirXSP)
+	yAxis        []float64 // active BFuelCal.RpmYSP from loaded binary (or DefaultRpmYSP)
+	targetAFR    []float64 // base target AFR values (petrol 14.70 base, kept synced with targetLambda)
+	targetLambda []float64 // normalized target lambda values (fuel-invariant)
 	displayedZ   []float64 // values currently shown in targetViewer (AFR or Lambda)
 	newFuel      []float64
 	difference   []float64
@@ -530,16 +582,29 @@ func NewFuelAdjusterWidget(mb *MatrixBuilder, updater FuelUpdater) *FuelAdjuster
 		afrE00:         afrE00,
 		afrE85:         afrE85,
 		smoothing:      0.50,
-		isLambda:       false,
+		targetMode:     "Target AFR",
 		targetMapMode:  "Auto",
-		targetAFR:      GetDefaultTargetAFR(0),
-		targetLambda:   GetDefaultTargetLambda(),
 		settings:       settings,
 	}
+	fuelSym, regionSym := fa.targetMapNames()
+	xData, yData, _ := fa.getBaseFuelMap(fuelSym)
+	fa.xAxis = xData
+	fa.yAxis = yData
+	initMask := fa.getClosedLoopMask(regionSym, xData, yData)
+	fa.resetAutoTarget(xData, yData, initMask)
+
 	fa.ExtendBaseWidget(fa)
 	fa.buildUI()
 	fa.recalculate()
 	return fa
+}
+
+func (fa *FuelAdjusterWidget) resetAutoTarget(xData, yData []float64, mask []bool) {
+	fa.targetLambda = AutoTargetLambdaForAxes(xData, yData, mask)
+	fa.targetAFR = make([]float64, len(fa.targetLambda))
+	for i, lam := range fa.targetLambda {
+		fa.targetAFR[i] = lam * 14.70
+	}
 }
 
 func (fa *FuelAdjusterWidget) stoichAFR() float64 {
@@ -573,9 +638,19 @@ func (fa *FuelAdjusterWidget) targetMapNames() (fuelSymbol, regionSymbol string)
 }
 
 func (fa *FuelAdjusterWidget) buildUI() {
-	// Mode selector: Target AFR vs. Target Lambda
-	fa.modeSelect = widget.NewSelect([]string{"Target AFR", "Target Lambda"}, func(s string) {
-		fa.isLambda = (s == "Target Lambda")
+	// Mode selector: Target AFR vs. Target Lambda vs. Match Bin Target (1 / BFuelCal.Map)
+	fa.modeSelect = widget.NewSelect([]string{"Target AFR", "Target Lambda", "Match Bin Target (1 / BFuelCal.Map)"}, func(s string) {
+		fa.targetMode = s
+		if s == "Match Bin Target (1 / BFuelCal.Map)" {
+			fuelSym, regionSym := fa.targetMapNames()
+			xData, yData, baseZ := fa.getBaseFuelMap(fuelSym)
+			mask := fa.getClosedLoopMask(regionSym, xData, yData)
+			fa.targetLambda = BinTargetLambda(baseZ, mask)
+			fa.targetAFR = make([]float64, len(fa.targetLambda))
+			for i, lam := range fa.targetLambda {
+				fa.targetAFR[i] = lam * 14.70
+			}
+		}
 		fa.updateTargetViewerDisplay()
 		fa.recalculate()
 	})
@@ -649,8 +724,18 @@ func (fa *FuelAdjusterWidget) buildUI() {
 	fa.statusLabel = widget.NewLabel("")
 
 	resetAFRBtn := widget.NewButtonWithIcon("Reset Target", theme.ViewRefreshIcon(), func() {
-		fa.targetAFR = GetDefaultTargetAFR(0)
-		fa.targetLambda = GetDefaultTargetLambda()
+		fuelSym, regionSym := fa.targetMapNames()
+		xData, yData, baseZ := fa.getBaseFuelMap(fuelSym)
+		mask := fa.getClosedLoopMask(regionSym, xData, yData)
+		if fa.targetMode == "Match Bin Target (1 / BFuelCal.Map)" {
+			fa.targetLambda = BinTargetLambda(baseZ, mask)
+			fa.targetAFR = make([]float64, len(fa.targetLambda))
+			for i, lam := range fa.targetLambda {
+				fa.targetAFR[i] = lam * 14.70
+			}
+		} else {
+			fa.resetAutoTarget(xData, yData, mask)
+		}
 		fa.updateTargetViewerDisplay()
 		fa.recalculate()
 		fa.statusLabel.SetText("Reset Target table to defaults")
@@ -703,15 +788,15 @@ func (fa *FuelAdjusterWidget) buildUI() {
 		widget.NewSeparator(),
 	)
 
-	initialMask := fa.getClosedLoopMask("LambdaCal.MaxLoadNormTab", DefaultAirXSP, DefaultRpmYSP)
-	fa.displayedZ = make([]float64, len(HardcodedBaseTargetAFR))
-	copy(fa.displayedZ, HardcodedBaseTargetAFR)
+	fuelSymbol, regionSymbol := fa.targetMapNames()
+	initialMask := fa.getClosedLoopMask(regionSymbol, fa.xAxis, fa.yAxis)
+	fa.displayedZ = make([]float64, len(fa.targetLambda))
 
 	// Tab 1: Target Map (Editable)
 	tCfg := &mapviewer.Config{
 		Name:           "Target Map",
-		XData:          DefaultAirXSP,
-		YData:          DefaultRpmYSP,
+		XData:          fa.xAxis,
+		YData:          fa.yAxis,
 		ZData:          fa.displayedZ,
 		RegionBorder:   initialMask,
 		XPrecision:     0,
@@ -723,15 +808,15 @@ func (fa *FuelAdjusterWidget) buildUI() {
 		Editable:       true,
 		ColorblindMode: colors.ModeNormal,
 		OnUpdateCell: func(idx int, data []float64) {
-			if idx >= 0 && idx < len(fa.targetAFR) {
+			if idx >= 0 && idx < len(fa.targetLambda) {
 				stoich := fa.stoichAFR()
 				val := data[idx]
-				if fa.isLambda {
+				if fa.targetMode != "Target AFR" {
 					fa.targetLambda[idx] = val
 					fa.targetAFR[idx] = val * 14.70
 				} else {
-					fa.targetAFR[idx] = val / (stoich / 14.70)
 					fa.targetLambda[idx] = val / stoich
+					fa.targetAFR[idx] = fa.targetLambda[idx] * 14.70
 				}
 				fa.recalculate()
 			}
@@ -743,9 +828,9 @@ func (fa *FuelAdjusterWidget) buildUI() {
 	// Tab 2: Adjusted Fuel Map Preview
 	pCfg := &mapviewer.Config{
 		Name:           "Adjusted Fuel Map Preview",
-		XData:          DefaultAirXSP,
-		YData:          DefaultRpmYSP,
-		ZData:          make([]float64, len(HardcodedBaseTargetAFR)),
+		XData:          fa.xAxis,
+		YData:          fa.yAxis,
+		ZData:          make([]float64, len(fa.targetLambda)),
 		RegionBorder:   initialMask,
 		XPrecision:     0,
 		YPrecision:     0,
@@ -763,9 +848,9 @@ func (fa *FuelAdjusterWidget) buildUI() {
 	// Tab 3: Difference Map (Δ New - Current)
 	dCfg := &mapviewer.Config{
 		Name:           "Difference (Δ New - Current)",
-		XData:          DefaultAirXSP,
-		YData:          DefaultRpmYSP,
-		ZData:          make([]float64, len(HardcodedBaseTargetAFR)),
+		XData:          fa.xAxis,
+		YData:          fa.yAxis,
+		ZData:          make([]float64, len(fa.targetLambda)),
 		RegionBorder:   initialMask,
 		XPrecision:     0,
 		YPrecision:     0,
@@ -788,7 +873,6 @@ func (fa *FuelAdjusterWidget) buildUI() {
 		func() TuningSettings { return fa.settings },
 	)
 
-	fuelSymbol, _ := fa.targetMapNames()
 	fa.tabContainer = container.NewAppTabs(
 		container.NewTabItemWithIcon("Target Map (Editable)", theme.DocumentIcon(), fa.targetViewer),
 		container.NewTabItemWithIcon("Preview "+fuelSymbol, theme.GridIcon(), fa.previewViewer),
@@ -820,18 +904,16 @@ func (fa *FuelAdjusterWidget) updateTargetViewerDisplay() {
 		return
 	}
 	stoich := fa.stoichAFR()
-	ratio := stoich / 14.70
-	displayData := make([]float64, len(fa.targetAFR))
-	if fa.isLambda {
+	displayData := make([]float64, len(fa.targetLambda))
+	if fa.targetMode != "Target AFR" {
 		fa.targetViewer.SetZPrecision(3)
-		for i, afr := range fa.targetAFR {
-			lam := afr / 14.70
+		for i, lam := range fa.targetLambda {
 			displayData[i] = math.Round(lam*1000) / 1000
 		}
 	} else {
 		fa.targetViewer.SetZPrecision(2)
-		for i, afr := range fa.targetAFR {
-			displayData[i] = math.Round(afr*ratio*100) / 100
+		for i, lam := range fa.targetLambda {
+			displayData[i] = math.Round(lam*stoich*100) / 100
 		}
 	}
 	_ = fa.targetViewer.SetZData(displayData)
@@ -839,8 +921,11 @@ func (fa *FuelAdjusterWidget) updateTargetViewerDisplay() {
 
 	if len(fa.tabContainer.Items) > 0 {
 		label := "Target Map (AFR) (Editable)"
-		if fa.isLambda {
+		switch fa.targetMode {
+		case "Target Lambda":
 			label = "Target Map (Lambda) (Editable)"
+		case "Match Bin Target (1 / BFuelCal.Map)":
+			label = "Target Map (1 / Bin) (Editable)"
 		}
 		fa.tabContainer.Items[0].Text = label
 		fa.tabContainer.Refresh()
@@ -1017,12 +1102,13 @@ func (fa *FuelAdjusterWidget) recalculate() {
 		counts = make([]int, len(baseZ))
 	}
 
-	// Keep targetLambda synchronized with targetAFR
-	if fa.targetLambda == nil || len(fa.targetLambda) != len(fa.targetAFR) {
-		fa.targetLambda = make([]float64, len(fa.targetAFR))
-	}
-	for i, afr := range fa.targetAFR {
-		fa.targetLambda[i] = afr / 14.70
+	// Keep targetLambda sized to the active fuel map
+	if len(fa.targetLambda) != len(baseZ) {
+		if fa.targetMode == "Match Bin Target (1 / BFuelCal.Map)" {
+			fa.targetLambda = BinTargetLambda(baseZ, mask)
+		} else {
+			fa.resetAutoTarget(xData, yData, mask)
+		}
 	}
 
 	cfg := FuelAdjustmentConfig{

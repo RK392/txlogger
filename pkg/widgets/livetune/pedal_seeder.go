@@ -7,115 +7,107 @@ import (
 	symbol "github.com/roffe/ecusymbol"
 )
 
-const PedalMapSymbol = "PedalMapCal.m_RequestMap"
+// MaxAirTabSymbol is the 1D T7 airmass ceiling table (16 x uint16 = 32 bytes,
+// indexed by AirCtrlCal.y_axis [450..5820] RPM). Clamping it acts downstream of
+// PedalMapCal so Out.X_AccPedal (0–100%) and kickdown stay completely stock
+// for the AW55-50 automatic transmission TCM.
+const MaxAirTabSymbol = "AirCtrlCal.m_MaxAirTab"
 
-// PedalSeeder snapshots the original PedalMapCal.m_RequestMap and clamps all
-// cells exceeding a target m_Request ceiling via UploadSymbolWithRetry, keeping
-// lower-demand cells untouched for normal drivability.
-type PedalSeeder struct {
+// MaxAirClamp snapshots the original AirCtrlCal.m_MaxAirTab values and clamps
+// every element to min(original[i], targetMgC) in SRAM with read-back verification.
+type MaxAirClamp struct {
 	session *Session
 
-	rows, cols   int
-	origSnapshot []float64 // full original PedalMapCal.m_RequestMap values
-	modified     bool
-	seededTarget float64
+	origSnapshot  []float64 // backed-up original AirCtrlCal.m_MaxAirTab values
+	modified      bool
+	clampedTarget float64
 }
 
-// NewPedalSeeder creates a PedalSeeder bound to session.
-func NewPedalSeeder(session *Session) *PedalSeeder {
-	return &PedalSeeder{session: session}
+// NewMaxAirClamp creates a MaxAirClamp bound to session.
+func NewMaxAirClamp(session *Session) *MaxAirClamp {
+	return &MaxAirClamp{session: session}
 }
 
-// IsModified reports whether PedalMapCal.m_RequestMap has been modified in this session.
-func (p *PedalSeeder) IsModified() bool {
-	return p.modified
+// IsModified reports whether AirCtrlCal.m_MaxAirTab has been clamped in this session.
+func (c *MaxAirClamp) IsModified() bool {
+	return c.modified
 }
 
-// SeededTarget returns the last applied ceiling target m_Request (mg/c).
-func (p *PedalSeeder) SeededTarget() float64 {
-	return p.seededTarget
+// ClampedTarget returns the last applied ceiling target airmass (mg/c).
+func (c *MaxAirClamp) ClampedTarget() float64 {
+	return c.clampedTarget
 }
 
-// OriginalSnapshot returns a copy of the snapshotted original pedal map values.
-func (p *PedalSeeder) OriginalSnapshot() []float64 {
-	return slices.Clone(p.origSnapshot)
+// OriginalSnapshot returns a copy of the backed-up original AirCtrlCal.m_MaxAirTab values.
+func (c *MaxAirClamp) OriginalSnapshot() []float64 {
+	return slices.Clone(c.origSnapshot)
 }
 
-func (p *PedalSeeder) resolveDimensions() (rows, cols int, sym *symbol.Symbol, err error) {
-	if p.session == nil || p.session.ShadowFW() == nil {
-		return 0, 0, nil, fmt.Errorf("no binary loaded")
+func (c *MaxAirClamp) resolveSymbol() (*symbol.Symbol, error) {
+	if c.session == nil || c.session.ShadowFW() == nil {
+		return nil, fmt.Errorf("no binary loaded")
 	}
-	fw := p.session.ShadowFW()
-	sym = fw.GetByName(PedalMapSymbol)
+	sym := c.session.ShadowFW().GetByName(MaxAirTabSymbol)
 	if sym == nil {
-		return 0, 0, nil, fmt.Errorf("symbol %s not found in binary", PedalMapSymbol)
+		return nil, fmt.Errorf("symbol %s not found in binary", MaxAirTabSymbol)
 	}
-	vals := sym.Float64s()
-	if len(vals) < 2 {
-		return 0, 0, nil, fmt.Errorf("%s has too few elements (%d)", PedalMapSymbol, len(vals))
+	if len(sym.Float64s()) == 0 {
+		return nil, fmt.Errorf("%s has no elements", MaxAirTabSymbol)
 	}
-	// X axis = PedalMapCal.n_EngineMap (RPM columns), Y axis = PedalMapCal.X_PedalMap (pedal rows)
-	if sx, sy := fw.GetByName("PedalMapCal.n_EngineMap"), fw.GetByName("PedalMapCal.X_PedalMap"); sx != nil && sy != nil {
-		c, r := len(sx.Float64s()), len(sy.Float64s())
-		if r >= 2 && c >= 1 && r*c == len(vals) {
-			return r, c, sym, nil
-		}
-	}
-	// Fallback: standard T7 PedalMapCal is 10 pedal rows x 8 RPM cols (or 16x8)
-	if len(vals)%8 == 0 && len(vals)/8 >= 2 {
-		return len(vals) / 8, 8, sym, nil
-	}
-	return 2, len(vals) / 2, sym, nil
+	return sym, nil
 }
 
-// ClampPedalMap snapshots the original PedalMapCal.m_RequestMap on first use,
-// clamps every cell above targetMgC down to targetMgC (starting from the
-// original snapshot so raising targetMgC later uncovers original values up to
-// the new ceiling), and uploads to SRAM via UploadSymbolWithRetry.
-func (p *PedalSeeder) ClampPedalMap(targetMgC float64) error {
+// ClampMaxAirTab backs up the original AirCtrlCal.m_MaxAirTab values on first
+// use, writes min(original[i], targetMgC) to all elements in SRAM (never
+// raising any cell above its flash value), and verifies the write via SRAM readback.
+func (c *MaxAirClamp) ClampMaxAirTab(targetMgC float64) error {
 	if targetMgC <= 0 {
 		return fmt.Errorf("target airmass must be positive (got %.1f)", targetMgC)
 	}
-	rows, cols, sym, err := p.resolveDimensions()
+	sym, err := c.resolveSymbol()
 	if err != nil {
 		return err
 	}
-	if !p.modified && len(p.origSnapshot) == 0 {
-		p.rows = rows
-		p.cols = cols
-		p.origSnapshot = slices.Clone(sym.Float64s())
+	if !c.modified && len(c.origSnapshot) == 0 {
+		c.origSnapshot = slices.Clone(sym.Float64s())
 	}
 
-	updated := slices.Clone(p.origSnapshot)
+	updated := slices.Clone(c.origSnapshot)
 	for i, v := range updated {
 		if v > targetMgC {
 			updated[i] = targetMgC
 		}
 	}
 	payload := sym.EncodeFloat64s(updated)
-	if err := p.session.UploadSymbolWithRetry(PedalMapSymbol, payload, DefaultMaxRetries, DefaultRetryDelaysMS); err != nil {
+	if err := c.session.UploadSymbolWithRetry(MaxAirTabSymbol, payload, DefaultMaxRetries, DefaultRetryDelaysMS); err != nil {
 		return err
 	}
-	p.modified = true
-	p.seededTarget = targetMgC
+	if err := c.session.VerifySRAMBytes(MaxAirTabSymbol, payload); err != nil {
+		return err
+	}
+	c.modified = true
+	c.clampedTarget = targetMgC
 	return nil
 }
 
-// RestoreOriginalMap restores the full snapshotted original PedalMapCal.m_RequestMap
-// back into SRAM via UploadSymbolWithRetry (leaving original_bin untouched).
-func (p *PedalSeeder) RestoreOriginalMap() error {
-	if !p.modified || len(p.origSnapshot) == 0 {
+// RestoreOriginalMaxAirTab restores the backed-up original AirCtrlCal.m_MaxAirTab
+// values to SRAM and verifies the restore via SRAM readback.
+func (c *MaxAirClamp) RestoreOriginalMaxAirTab() error {
+	if !c.modified || len(c.origSnapshot) == 0 {
 		return nil
 	}
-	_, _, sym, err := p.resolveDimensions()
+	sym, err := c.resolveSymbol()
 	if err != nil {
 		return err
 	}
-	payload := sym.EncodeFloat64s(p.origSnapshot)
-	if err := p.session.UploadSymbolWithRetry(PedalMapSymbol, payload, DefaultMaxRetries, DefaultRetryDelaysMS); err != nil {
+	payload := sym.EncodeFloat64s(c.origSnapshot)
+	if err := c.session.UploadSymbolWithRetry(MaxAirTabSymbol, payload, DefaultMaxRetries, DefaultRetryDelaysMS); err != nil {
 		return err
 	}
-	p.modified = false
-	p.seededTarget = 0
+	if err := c.session.VerifySRAMBytes(MaxAirTabSymbol, payload); err != nil {
+		return err
+	}
+	c.modified = false
+	c.clampedTarget = 0
 	return nil
 }

@@ -52,10 +52,15 @@ func (mw *MainWindow) openLiveTune() {
 	}
 	session := livetune.NewSession(mw.filename, origBytes, shadowFW, writer, mw.Log)
 
+	var inner *multiwindow.InnerWindow
 	lt := livetune.NewWidget(livetune.WidgetConfig{
 		Session:      session,
 		Settings:     matrixbuilder.LoadTuningSettings(),
 		ParentWindow: mw.Window,
+		IsActive: func() bool {
+			wins := mw.wm.Windows()
+			return inner != nil && len(wins) > 0 && wins[len(wins)-1] == inner
+		},
 		GetRAMWriter: func() livetune.RAMWriter {
 			if mw.dlc != nil {
 				return mw.dlc
@@ -75,7 +80,7 @@ func (mw *MainWindow) openLiveTune() {
 		},
 	})
 
-	inner := multiwindow.NewInnerWindowWithIcon(winTitle, lt, theme.MediaPlayIcon())
+	inner = multiwindow.NewInnerWindowWithIcon(winTitle, lt, theme.MediaPlayIcon())
 	inner.OnClose = lt.Close
 	mw.wm.Add(inner)
 	inner.Resize(fyne.NewSize(1060, 760).Min(mw.wm.Size()))

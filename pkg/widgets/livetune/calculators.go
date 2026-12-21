@@ -27,12 +27,14 @@ type PullSample struct {
 	PWME85Adj     float64 // BoostProt.pwm_E85adj (raw 0.1% PWM, CF=1)
 	BoostAdap     float64 // BoostAdap.Adaption (raw 0.1% PWM, CF=1)
 
-	// Pedal, pressure, temps, FCut
-	PedalOut  float64 // Out.X_AccPedal
-	PressBar  float64 // ActualIn.p_AirInlet
-	TEngine   float64 // ActualIn.T_Engine
-	TAirInlet float64 // ActualIn.T_AirInlet
-	FCut      float64 // FCut.CutStatus
+	// Pedal, pressure, temps, FCut, speed
+	PedalOut        float64 // Out.X_AccPedal
+	PressBar        float64 // ActualIn.p_AirInlet
+	TEngine         float64 // ActualIn.T_Engine
+	TAirInlet       float64 // ActualIn.T_AirInlet
+	FCut            float64 // FCut.CutStatus
+	VehicleSpeed    float64 // In.v_Vehicle (km/h)
+	HasVehicleSpeed bool
 
 	// Fuel / Lambda / Knock
 	LambdaInt      float64 // Lambda.LambdaInt (%)
@@ -48,23 +50,116 @@ type PullSample struct {
 	ActiveAirDem    int
 }
 
-// CheckPullKnock inspects a captured pull for knock retard (IgnProt.fi_Offset < -0.5°)
-// or any cylinder knock-counter increment (KnkDetAdap.KnkCntCyl.*).
-func CheckPullKnock(samples []PullSample, retardThreshold float64) (blocked bool, reason string) {
+const defaultSevereKnockThreshold = -4.0
+
+// KnockAnalysis summarizes active-pull knock events after filtering out idle/park
+// shift retards and isolated 1–2 tick T7 knock-reference adaptation pulses.
+type KnockAnalysis struct {
+	AnyKnock     bool
+	Reason       string
+	SevereKnock  bool
+	SevereReason string
+	KnockedRow   []bool // per-sample flag for rows to exclude from fuel median
+}
+
+// isActivePullSample reports whether s represents an active load pull where
+// knock evaluation is meaningful (excludes parked/idle shift retards and cruise).
+func isActivePullSample(s PullSample, targetMgC float64) bool {
+	minMAF := 450.0
+	if targetMgC-150.0 > minMAF {
+		minMAF = targetMgC - 150.0
+	}
+	if s.MAF < minMAF {
+		return false
+	}
+	if s.PedalOut < 20.0 {
+		return false
+	}
+	if s.HasVehicleSpeed && s.VehicleSpeed < 15.0 {
+		return false
+	}
+	if s.HasActiveAirDem && s.ActiveAirDem == 12 {
+		return false
+	}
+	return true
+}
+
+// isIsolatedAdaptPulse detects T7's normal 1–2 tick -10.0° knock-reference
+// adaptation pulse (KnkAdaptCal.IgnOffset = -100): a sudden drop of <= -8.0°
+// that returns to >= -0.5° within <= 150 ms with zero cylinder knock counter increment.
+func isIsolatedAdaptPulse(samples []PullSample, i int, knkInc []bool) bool {
+	s := samples[i]
+	if math.IsNaN(s.IgnOffset) || s.IgnOffset > -8.0 {
+		return false
+	}
+	start := i
+	for start > 0 && !math.IsNaN(samples[start-1].IgnOffset) && samples[start-1].IgnOffset < -0.5 {
+		start--
+		if samples[i].TimeSec-samples[start].TimeSec > 0.150 {
+			return false
+		}
+	}
+	if start > 0 && !math.IsNaN(samples[start-1].IgnOffset) {
+		if samples[start].IgnOffset-samples[start-1].IgnOffset > -8.0 {
+			return false
+		}
+	}
+	end := i
+	returned := false
+	for end < len(samples) {
+		if end < len(knkInc) && knkInc[end] {
+			return false
+		}
+		if samples[end].TimeSec-samples[start].TimeSec > 0.150 {
+			return false
+		}
+		if !math.IsNaN(samples[end].IgnOffset) && samples[end].IgnOffset >= -0.5 {
+			returned = true
+			break
+		}
+		end++
+	}
+	if !returned {
+		return false
+	}
+	for k := start; k < end; k++ {
+		if k < len(knkInc) && knkInc[k] {
+			return false
+		}
+	}
+	return true
+}
+
+// AnalyzePullKnock inspects active pull samples for knock retard or cylinder
+// knock counter increments, ignoring idle/park retards and isolated 1–2 tick
+// T7 -10.0° knock-reference adaptation pulses.
+func AnalyzePullKnock(samples []PullSample, targetMgC, retardThreshold, severeThreshold float64) KnockAnalysis {
 	if retardThreshold == 0 {
 		retardThreshold = -0.5
 	}
+	if severeThreshold == 0 {
+		severeThreshold = defaultSevereKnockThreshold
+	}
+	n := len(samples)
+	out := KnockAnalysis{
+		KnockedRow: make([]bool, n),
+	}
+	if n == 0 {
+		return out
+	}
+
+	knkInc := make([]bool, n)
+	knkCylMsg := make([]string, n)
 	var prev [4]float64
 	hasPrev := false
-	for _, s := range samples {
-		if !math.IsNaN(s.IgnOffset) && s.IgnOffset < retardThreshold {
-			return true, fmt.Sprintf("knock retard detected (IgnProt.fi_Offset = %.1f° < %.1f°)", s.IgnOffset, retardThreshold)
-		}
+	for i, s := range samples {
 		if s.HasKnkCnt {
 			if hasPrev {
 				for c := 0; c < 4; c++ {
 					if s.KnkCntCyl[c] > prev[c] {
-						return true, fmt.Sprintf("knock counter increment on Cyl%d (%.0f -> %.0f)", c+1, prev[c], s.KnkCntCyl[c])
+						knkInc[i] = true
+						knkCylMsg[i] = fmt.Sprintf("knock counter increment on Cyl%d (%.0f -> %.0f)", c+1, prev[c], s.KnkCntCyl[c])
+						break
 					}
 				}
 			}
@@ -72,7 +167,42 @@ func CheckPullKnock(samples []PullSample, retardThreshold float64) (blocked bool
 			hasPrev = true
 		}
 	}
-	return false, ""
+
+	for i, s := range samples {
+		if !isActivePullSample(s, targetMgC) {
+			continue
+		}
+		if knkInc[i] {
+			out.KnockedRow[i] = true
+			if !out.AnyKnock {
+				out.AnyKnock = true
+				out.Reason = knkCylMsg[i]
+			}
+		}
+		if !math.IsNaN(s.IgnOffset) && s.IgnOffset < retardThreshold {
+			if isIsolatedAdaptPulse(samples, i, knkInc) {
+				out.KnockedRow[i] = true
+				continue
+			}
+			out.KnockedRow[i] = true
+			if !out.AnyKnock {
+				out.AnyKnock = true
+				out.Reason = fmt.Sprintf("knock retard detected (IgnProt.fi_Offset = %.1f° < %.1f°)", s.IgnOffset, retardThreshold)
+			}
+			if s.IgnOffset < severeThreshold && !out.SevereKnock {
+				out.SevereKnock = true
+				out.SevereReason = fmt.Sprintf("severe knock retard during pull (IgnProt.fi_Offset = %.1f° < %.1f°)", s.IgnOffset, severeThreshold)
+			}
+		}
+	}
+	return out
+}
+
+// CheckPullKnock inspects active pull samples for knock retard (IgnProt.fi_Offset < threshold)
+// or any cylinder knock-counter increment (KnkDetAdap.KnkCntCyl.*).
+func CheckPullKnock(samples []PullSample, retardThreshold float64) (blocked bool, reason string) {
+	ka := AnalyzePullKnock(samples, 0, retardThreshold, defaultSevereKnockThreshold)
+	return ka.AnyKnock, ka.Reason
 }
 
 // FuelProposal holds the proposed RAM_BFuelCal.Map update from a captured pull.
@@ -87,6 +217,7 @@ type FuelProposal struct {
 	RejectedTrqLim int
 	KnockBlocked   bool
 	KnockReason    string
+	KnockWarning   string
 	LastGatePill   GateDecision
 }
 
@@ -114,11 +245,7 @@ func ComputeLiveFuelProposal(
 		return res
 	}
 
-	if blocked, reason := CheckPullKnock(samples, settings.KnockRetardThreshold); blocked {
-		res.KnockBlocked = true
-		res.KnockReason = reason
-		return res
-	}
+	ka := AnalyzePullKnock(samples, targetMgC, settings.KnockRetardThreshold, defaultSevereKnockThreshold)
 
 	// Build flow-aligned Lambda.External across the pull
 	n := len(samples)
@@ -136,10 +263,22 @@ func ComputeLiveFuelProposal(
 
 	cols := len(xAxis)
 	cellRatios := make([][]float64, nCells)
+	cellKnocked := make([]bool, nCells)
 	fcutLockUntil := math.Inf(-1)
 	prevGear := 0
+	windowSec := settings.TransientWindowMS / 1000.0
+	lbIdx := 0
 
 	for i, s := range samples {
+		if i > 0 {
+			if windowSec <= 0 {
+				lbIdx = i - 1
+			} else {
+				for lbIdx+1 < i && (s.TimeSec-samples[lbIdx+1].TimeSec) >= windowSec {
+					lbIdx++
+				}
+			}
+		}
 		if s.FCut != 0 {
 			fcutLockUntil = s.TimeSec + settings.FCutRecoveryLockoutSec
 		}
@@ -152,8 +291,8 @@ func ComputeLiveFuelProposal(
 			continue
 		}
 		if i > 0 {
-			dt := s.TimeSec - samples[i-1].TimeSec
-			if dt > 0 && math.Abs(s.PressBar-samples[i-1].PressBar)/dt > settings.MaxDPdtOL {
+			dt := s.TimeSec - samples[lbIdx].TimeSec
+			if dt > 0 && math.Abs(s.PressBar-samples[lbIdx].PressBar)/dt > settings.MaxDPdtOL {
 				prevGear = s.GearCode
 				continue
 			}
@@ -186,9 +325,29 @@ func ComputeLiveFuelProposal(
 			continue
 		}
 
+		// When targeting an open-loop column (> 600 mg/c), only include active
+		// open-loop pull samples so cruise/idle cells (<= 600 mg/c) are untouched.
+		if targetMgC > 600.0 {
+			if !isActivePullSample(s, targetMgC) || s.MAF <= 600.0 {
+				continue
+			}
+		}
+
 		c := nearestIdx(xAxis, s.MAF)
 		r := nearestIdx(yAxis, s.RPM)
 		idx := r*cols + c
+
+		// When targeting an open-loop column (> 600 mg/c), skip closed-loop cells
+		// (target lambda ~1.000) so open-loop wideband pulls only adjust open-loop cells.
+		if targetMgC > 600.0 && idx < len(targetLambda) && targetLambda[idx] >= 0.995 {
+			continue
+		}
+
+		// Filter knocked rows out of per-cell median so knock enrichment doesn't bias deltas.
+		if ka.KnockedRow[i] {
+			cellKnocked[idx] = true
+			continue
+		}
 
 		var ratio float64
 		if s.MAF <= 600.0 && (targetMgC <= 0 || targetMgC <= 600.0) {
@@ -211,10 +370,18 @@ func ComputeLiveFuelProposal(
 		}
 	}
 
+	minHits := settings.MinValidSamplesOL
+	if minHits < 1 {
+		minHits = 1
+	}
+	if len(samples) < minHits {
+		minHits = 1
+	}
+
 	rawProposed := slices.Clone(curMap)
 	for i, ratios := range cellRatios {
 		res.CellHits[i] = len(ratios)
-		if len(ratios) == 0 {
+		if len(ratios) < minHits {
 			continue
 		}
 		slices.Sort(ratios)
@@ -227,6 +394,26 @@ func ComputeLiveFuelProposal(
 		res.Deltas[i] = math.Round((res.ProposedMap[i]-curMap[i])*100) / 100
 		if math.Abs(res.Deltas[i]) > 1e-6 {
 			res.UpdatedCells++
+		}
+	}
+
+	// Fuel-mode knock policy:
+	// - Hard-block on severe knock (< -4.0°) during active pull.
+	// - Hard-block if trying to lean out (delta < 0) a cell where knock occurred.
+	// - Allow enrichment (delta >= 0) with a non-blocking warning on mild knock.
+	if ka.SevereKnock {
+		res.KnockBlocked = true
+		res.KnockReason = ka.SevereReason
+	} else if ka.AnyKnock {
+		for i, d := range res.Deltas {
+			if d < 0 && cellKnocked[i] {
+				res.KnockBlocked = true
+				res.KnockReason = fmt.Sprintf("refusing to lean cell %d (%+.2f) where knock occurred (%s)", i, d, ka.Reason)
+				break
+			}
+		}
+		if !res.KnockBlocked {
+			res.KnockWarning = fmt.Sprintf("Mild knock during pull (%s) — knocked rows filtered; enrichment allowed", ka.Reason)
 		}
 	}
 	return res
@@ -274,9 +461,9 @@ func ComputeLiveBoostProposal(
 		return res
 	}
 
-	if blocked, reason := CheckPullKnock(samples, settings.KnockRetardThreshold); blocked {
+	if ka := AnalyzePullKnock(samples, targetMgC, settings.KnockRetardThreshold, defaultSevereKnockThreshold); ka.AnyKnock {
 		res.KnockBlocked = true
-		res.KnockReason = reason
+		res.KnockReason = ka.Reason
 		return res
 	}
 

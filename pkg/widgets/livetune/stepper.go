@@ -10,7 +10,7 @@ type StepperState string
 
 const (
 	StateSelectColumn  StepperState = "SELECT_COLUMN"
-	StateSeedPedalRows StepperState = "SEED_PEDAL_ROWS"
+	StateClampMaxAir   StepperState = "CLAMP_MAX_AIR"
 	StateCapturePull   StepperState = "CAPTURE_PULL"
 	StateReviewDeltas  StepperState = "REVIEW_DELTAS"
 	StateUploadSRAM    StepperState = "UPLOAD_SRAM"
@@ -45,21 +45,21 @@ type Stepper struct {
 	Mode               TuneMode
 	Columns            []float64 // target airmass sequence in mg/c
 	ColIdx             int
-	LastUploadFailed   bool
-	PromptRestorePedal bool
-	LastMessage        string
+	LastUploadFailed    bool
+	PromptRestoreMaxAir bool
+	LastMessage         string
 
 	// Review nudges applied to the focused cell/row during REVIEW_DELTAS
 	FuelNudgePct  float64 // ±1% increments
 	BoostNudgePWM float64 // ±1% PWM increments
 
 	// Hooks invoked only when explicitly triggered by operator keypresses
-	OnSeedPedal     func(targetMgC float64) error
+	OnClampMaxAir   func(targetMgC float64) error
 	OnStartCapture  func(targetMgC float64)
 	OnFinishCapture func(targetMgC float64)
 	OnUploadSRAM    func() error
 	OnNudgeReview   func(mode TuneMode, delta float64)
-	OnEscapeDisarm  func() (pedalModified bool)
+	OnEscapeDisarm  func() (maxAirRestoreErr error, wasModified bool)
 }
 
 // NewStepper initializes a Stepper in SELECT_COLUMN with default target columns.
@@ -94,20 +94,24 @@ func (st *Stepper) CurrentTargetMgC() float64 {
 // HandleKey processes one explicit operator keypress and returns a human-readable
 // status message. No background timer or callback ever advances State automatically.
 func (st *Stepper) HandleKey(key KeyAction) string {
-	st.PromptRestorePedal = false
+	st.PromptRestoreMaxAir = false
 
 	switch key {
 	case KeyEscape:
-		pedalMod := false
+		var restoreErr error
+		var wasMod bool
 		if st.OnEscapeDisarm != nil {
-			pedalMod = st.OnEscapeDisarm()
+			restoreErr, wasMod = st.OnEscapeDisarm()
 		}
 		st.LastUploadFailed = false
-		st.PromptRestorePedal = pedalMod
 		st.State = StateSelectColumn
-		if pedalMod {
-			st.LastMessage = "Esc: Disarmed live writes. Original pedal rows were modified — confirm restore."
-		} else {
+		switch {
+		case wasMod && restoreErr != nil:
+			st.PromptRestoreMaxAir = true
+			st.LastMessage = fmt.Sprintf("Esc: Disarmed live writes. Failed to restore AirCtrlCal.m_MaxAirTab: %v", restoreErr)
+		case wasMod:
+			st.LastMessage = "Esc: Restored original AirCtrlCal.m_MaxAirTab, disarmed live writes, and returned to SELECT_COLUMN."
+		default:
 			st.LastMessage = "Esc: Disarmed live writes and returned to SELECT_COLUMN."
 		}
 		return st.LastMessage
@@ -133,15 +137,15 @@ func (st *Stepper) HandleKey(key KeyAction) string {
 func (st *Stepper) handleEnter() string {
 	switch st.State {
 	case StateSelectColumn:
-		st.State = StateSeedPedalRows
-		st.LastMessage = fmt.Sprintf("Column %.0f mg/c selected. Press [Enter] to clamp PedalMapCal.m_RequestMap ceiling.", st.CurrentTargetMgC())
+		st.State = StateClampMaxAir
+		st.LastMessage = fmt.Sprintf("Column %.0f mg/c selected. Press [Enter] to clamp AirCtrlCal.m_MaxAirTab ceiling.", st.CurrentTargetMgC())
 
-	case StateSeedPedalRows:
+	case StateClampMaxAir:
 		target := st.CurrentTargetMgC()
-		if st.OnSeedPedal != nil {
-			if err := st.OnSeedPedal(target); err != nil {
+		if st.OnClampMaxAir != nil {
+			if err := st.OnClampMaxAir(target); err != nil {
 				st.LastUploadFailed = true
-				st.LastMessage = fmt.Sprintf("Pedal clamp failed (UNSYNCED): %v — press [Enter] to retry or [Esc] to abort.", err)
+				st.LastMessage = fmt.Sprintf("MaxAirTab clamp failed (UNSYNCED): %v — press [Enter] to retry or [Esc] to abort.", err)
 				return st.LastMessage
 			}
 		}
@@ -150,7 +154,7 @@ func (st *Stepper) handleEnter() string {
 		if st.OnStartCapture != nil {
 			st.OnStartCapture(target)
 		}
-		st.LastMessage = fmt.Sprintf("PedalMap clamped to <= %.0f mg/c. Capturing pull — press [Enter] when pull is complete.", target)
+		st.LastMessage = fmt.Sprintf("AirCtrlCal.m_MaxAirTab clamped to <= %.0f mg/c. Capturing pull — press [Enter] when pull is complete.", target)
 
 	case StateCapturePull:
 		if st.OnFinishCapture != nil {
@@ -198,16 +202,16 @@ func (st *Stepper) handleRight() string {
 		if st.ColIdx+1 < len(st.Columns) {
 			st.ColIdx++
 			st.State = StateSelectColumn
-			st.LastMessage = fmt.Sprintf("Advanced to column %d/%d (%.0f mg/c). Press [Enter] to prepare seeding.",
+			st.LastMessage = fmt.Sprintf("Advanced to column %d/%d (%.0f mg/c). Press [Enter] to prepare MaxAirTab clamp.",
 				st.ColIdx+1, len(st.Columns), st.CurrentTargetMgC())
 		} else {
 			st.State = StateSelectColumn
 			st.LastMessage = fmt.Sprintf("Already at final column %d/%d (%.0f mg/c).",
 				st.ColIdx+1, len(st.Columns), st.CurrentTargetMgC())
 		}
-	case StateSeedPedalRows:
+	case StateClampMaxAir:
 		st.State = StateCapturePull
-		st.LastMessage = "Moved to CAPTURE_PULL (without seeding). Press [Enter] to finish capture."
+		st.LastMessage = "Moved to CAPTURE_PULL (without clamping MaxAirTab). Press [Enter] to finish capture."
 	case StateCapturePull:
 		if st.OnFinishCapture != nil {
 			st.OnFinishCapture(st.CurrentTargetMgC())
@@ -234,12 +238,12 @@ func (st *Stepper) handleLeft() string {
 		} else {
 			st.LastMessage = "Already at first column."
 		}
-	case StateSeedPedalRows:
+	case StateClampMaxAir:
 		st.State = StateSelectColumn
 		st.LastMessage = "Returned to SELECT_COLUMN."
 	case StateCapturePull:
-		st.State = StateSeedPedalRows
-		st.LastMessage = "Returned to SEED_PEDAL_ROWS."
+		st.State = StateClampMaxAir
+		st.LastMessage = "Returned to CLAMP_MAX_AIR."
 	case StateReviewDeltas:
 		st.State = StateCapturePull
 		st.LastMessage = "Returned to CAPTURE_PULL."

@@ -1,9 +1,11 @@
 // Package livetune implements an interactive, keyboard-driven Live Tune
 // (Boost & Fuel) workflow for Trionic 7 open binaries with SRAM writes,
-// shadow .bin mirroring, pedal-map airmass seeding, and gear/torque gating.
+// shadow .bin mirroring, AirCtrlCal.m_MaxAirTab airmass ceiling clamping,
+// and gear/torque gating.
 package livetune
 
 import (
+	"bytes"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -308,8 +310,42 @@ func (s *Session) UploadFloat64sWithBounds(symbolName string, proposed []float64
 	return s.UploadSymbolWithRetry(symbolName, payload, DefaultMaxRetries, DefaultRetryDelaysMS)
 }
 
+// VerifySRAMBytes reads back symbolName from ECU SRAM via GetRAM and verifies
+// the returned bytes match expected verbatim.
+func (s *Session) VerifySRAMBytes(symbolName string, expected []byte) error {
+	s.mu.Lock()
+	fw := s.shadowFW
+	writer := s.writer
+	logFn := s.logFn
+	s.mu.Unlock()
+
+	if fw == nil {
+		return fmt.Errorf("no shadow binary loaded")
+	}
+	if writer == nil {
+		return fmt.Errorf("no active ECU connection for SRAM readback")
+	}
+	sym := fw.GetByName(symbolName)
+	if sym == nil {
+		return fmt.Errorf("symbol %s not found in loaded binary", symbolName)
+	}
+	addr, err := ResolveSRAMAddress(sym)
+	if err != nil {
+		return err
+	}
+	got, err := writer.GetRAM(addr, uint32(len(expected)))
+	if err != nil {
+		return fmt.Errorf("readback %s @ 0x%08X failed: %w", symbolName, addr, err)
+	}
+	if !bytes.Equal(got, expected) {
+		return fmt.Errorf("readback mismatch for %s @ 0x%08X (got %d bytes, expected %d)", symbolName, addr, len(got), len(expected))
+	}
+	logFn(fmt.Sprintf("[VERIFY OK] %s @ 0x%08X (%d bytes verified)", symbolName, addr, len(expected)))
+	return nil
+}
+
 // RevertAllToFlash writes the original flash bytes of every modified symbol
-// back to SRAM (including pedal map rows and boost adaptation flags).
+// back to SRAM (including AirCtrlCal.m_MaxAirTab and boost adaptation flags).
 func (s *Session) RevertAllToFlash() error {
 	s.mu.Lock()
 	names := make([]string, 0, len(s.origSymBytes))

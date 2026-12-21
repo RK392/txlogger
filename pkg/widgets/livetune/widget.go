@@ -26,11 +26,12 @@ var (
 
 // WidgetConfig configures the interactive Live Tune widget.
 type WidgetConfig struct {
-	Session       *Session
-	Settings      matrixbuilder.TuningSettings
-	ParentWindow  fyne.Window
-	OnSaveShadow  func(s *Session)
-	GetRAMWriter  func() RAMWriter
+	Session      *Session
+	Settings     matrixbuilder.TuningSettings
+	ParentWindow fyne.Window
+	OnSaveShadow func(s *Session)
+	GetRAMWriter func() RAMWriter
+	IsActive     func() bool
 }
 
 // Widget is the interactive, keyboard-driven Live Tune (Boost & Fuel) UI.
@@ -39,18 +40,19 @@ type Widget struct {
 
 	cfg     WidgetConfig
 	session *Session
-	seeder  *PedalSeeder
+	clamp   *MaxAirClamp
 	gate    GearGateConfig
 	stepper *Stepper
 
 	// Live ebus capture state
-	mu            sync.Mutex
-	capturing     bool
-	captureStart  time.Time
-	liveSample    PullSample
-	pullSamples   []PullSample
-	ebusCancels   []func()
-	consoleLines  []string
+	mu             sync.Mutex
+	capturing      bool
+	captureStart   time.Time
+	liveSample     PullSample
+	pullSamples    []PullSample
+	ebusCancels    []func()
+	prevOnTypedKey func(*fyne.KeyEvent)
+	consoleLines   []string
 	fuelProposal  FuelProposal
 	boostProposal BoostProposal
 
@@ -85,17 +87,56 @@ func NewWidget(cfg WidgetConfig) *Widget {
 	w := &Widget{
 		cfg:     cfg,
 		session: cfg.Session,
-		seeder:  NewPedalSeeder(cfg.Session),
+		clamp:   NewMaxAirClamp(cfg.Session),
 		gate:    LoadGearGateFromBin(cfg.Session.ShadowFW(), cfg.Settings),
-		stepper: NewStepper([]float64{600, 750, 900, 1050, 1150}),
+		stepper: NewStepper([]float64{660, 720, 780, 840, 900, 1050, 1300}),
 	}
 	w.liveSample.IgnOffset = 0
 	w.ExtendBaseWidget(w)
 	w.wireStepperHooks()
 	w.buildUI()
+	w.installCanvasKeyFallback()
 	w.subscribeEbus()
 	w.refreshUI()
 	return w
+}
+
+func (w *Widget) focusSelf() {
+	if w.cfg.ParentWindow == nil {
+		return
+	}
+	if c := w.cfg.ParentWindow.Canvas(); c != nil {
+		c.Focus(w)
+	}
+}
+
+// installCanvasKeyFallback catches keyboard shortcuts when no Entry has focus
+// (e.g. after clicking a button, tab, or label in Fyne, which unfocuses w)
+// while Live Tune is the active inner window.
+func (w *Widget) installCanvasKeyFallback() {
+	if w.cfg.ParentWindow == nil {
+		return
+	}
+	c := w.cfg.ParentWindow.Canvas()
+	if c == nil {
+		return
+	}
+	w.prevOnTypedKey = c.OnTypedKey()
+	prev := w.prevOnTypedKey
+	c.SetOnTypedKey(func(ev *fyne.KeyEvent) {
+		if w.cfg.IsActive == nil || w.cfg.IsActive() {
+			switch ev.Name {
+			case fyne.KeyReturn, fyne.KeyEnter,
+				fyne.KeyRight, fyne.KeyLeft, fyne.KeyUp, fyne.KeyDown,
+				fyne.KeyEscape:
+				w.TypedKey(ev)
+				return
+			}
+		}
+		if prev != nil {
+			prev(ev)
+		}
+	})
 }
 
 func (w *Widget) CreateRenderer() fyne.WidgetRenderer {
@@ -124,14 +165,27 @@ func (w *Widget) TypedKey(ev *fyne.KeyEvent) {
 	}
 }
 
-// Close unsubscribes from ebus and prompts to restore modified pedal rows.
+// Close unsubscribes from ebus, restores the canvas key handler, and restores
+// AirCtrlCal.m_MaxAirTab to SRAM if it was clamped during this session.
 func (w *Widget) Close() {
+	if w.cfg.ParentWindow != nil {
+		if c := w.cfg.ParentWindow.Canvas(); c != nil {
+			c.SetOnTypedKey(w.prevOnTypedKey)
+		}
+	}
 	for _, cancel := range w.ebusCancels {
 		cancel()
 	}
 	w.ebusCancels = nil
-	if w.seeder != nil && w.seeder.IsModified() {
-		w.promptRestorePedalDialog()
+	if w.clamp != nil && w.clamp.IsModified() {
+		w.refreshWriter()
+		w.session.Arm()
+		if err := w.clamp.RestoreOriginalMaxAirTab(); err != nil {
+			w.appendConsole("Failed to restore AirCtrlCal.m_MaxAirTab on close: " + err.Error())
+			w.promptRestoreMaxAirDialog()
+		} else {
+			w.appendConsole("Restored original AirCtrlCal.m_MaxAirTab to SRAM on close.")
+		}
 	}
 }
 
@@ -156,10 +210,10 @@ func (w *Widget) refreshWriter() {
 }
 
 func (w *Widget) wireStepperHooks() {
-	w.stepper.OnSeedPedal = func(targetMgC float64) error {
+	w.stepper.OnClampMaxAir = func(targetMgC float64) error {
 		w.refreshWriter()
 		w.session.Arm()
-		return w.seeder.ClampPedalMap(targetMgC)
+		return w.clamp.ClampMaxAirTab(targetMgC)
 	}
 	w.stepper.OnStartCapture = func(targetMgC float64) {
 		w.mu.Lock()
@@ -205,12 +259,19 @@ func (w *Widget) wireStepperHooks() {
 			}
 		}
 	}
-	w.stepper.OnEscapeDisarm = func() bool {
+	w.stepper.OnEscapeDisarm = func() (error, bool) {
 		w.mu.Lock()
 		w.capturing = false
 		w.mu.Unlock()
+		wasMod := w.clamp != nil && w.clamp.IsModified()
+		var restoreErr error
+		if wasMod {
+			w.refreshWriter()
+			w.session.Arm()
+			restoreErr = w.clamp.RestoreOriginalMaxAirTab()
+		}
 		w.session.Disarm()
-		return w.seeder.IsModified()
+		return restoreErr, wasMod
 	}
 }
 
@@ -218,28 +279,29 @@ func (w *Widget) dispatchKey(key KeyAction) {
 	msg := w.stepper.HandleKey(key)
 	w.appendConsole(msg)
 	w.refreshUI()
-	if w.stepper.PromptRestorePedal {
-		w.promptRestorePedalDialog()
+	w.focusSelf()
+	if w.stepper.PromptRestoreMaxAir {
+		w.promptRestoreMaxAirDialog()
 	}
 }
 
-func (w *Widget) promptRestorePedalDialog() {
+func (w *Widget) promptRestoreMaxAirDialog() {
 	if w.cfg.ParentWindow == nil {
 		return
 	}
 	dialog.ShowConfirm(
-		"Restore Original Pedal Map?",
-		"PedalMapCal.m_RequestMap was clamped during this Live Tune session.\nRestore the original PedalMapCal.m_RequestMap to SRAM now?",
+		"Restore Original MaxAirTab?",
+		"AirCtrlCal.m_MaxAirTab was clamped during this Live Tune session.\nRestore the original AirCtrlCal.m_MaxAirTab to SRAM now?",
 		func(yes bool) {
 			if !yes {
 				return
 			}
 			w.refreshWriter()
 			w.session.Arm()
-			if err := w.seeder.RestoreOriginalMap(); err != nil {
-				w.appendConsole("Failed to restore pedal map: " + err.Error())
+			if err := w.clamp.RestoreOriginalMaxAirTab(); err != nil {
+				w.appendConsole("Failed to restore AirCtrlCal.m_MaxAirTab: " + err.Error())
 			} else {
-				w.appendConsole("Restored original PedalMapCal.m_RequestMap to SRAM.")
+				w.appendConsole("Restored original AirCtrlCal.m_MaxAirTab to SRAM.")
 			}
 			w.refreshUI()
 		},
@@ -263,13 +325,19 @@ func (w *Widget) computeProposals(samples []PullSample, targetMgC float64) {
 			yAxis = sy.Float64s()
 		}
 		curMap := sym.Float64s()
-		tgtLam := matrixbuilder.GetDefaultTargetLambda()
-		if len(tgtLam) != len(curMap) {
-			tgtLam = make([]float64, len(curMap))
-			for i := range tgtLam {
-				tgtLam[i] = 0.85
+		var mask []bool
+		if ml := fw.GetByName("LambdaCal.MaxLoadNormTab"); ml != nil && len(ml.Float64s()) > 0 {
+			rpmLim := matrixbuilder.DefaultClosedLoopRpm
+			if sr := fw.GetByName("LambdaCal.n_EngYSP"); sr != nil && len(sr.Float64s()) == len(ml.Float64s()) {
+				rpmLim = sr.Float64s()
+			} else if len(yAxis) == len(ml.Float64s()) {
+				rpmLim = yAxis
 			}
+			mask = matrixbuilder.GetClosedLoopMask(xAxis, yAxis, rpmLim, ml.Float64s())
+		} else {
+			mask = matrixbuilder.GetClosedLoopMask(xAxis, yAxis, matrixbuilder.DefaultClosedLoopRpm, matrixbuilder.DefaultClosedLoopMaxLoad)
 		}
+		tgtLam := matrixbuilder.AutoTargetLambdaForAxes(xAxis, yAxis, mask)
 		w.fuelProposal = ComputeLiveFuelProposal(
 			samples, targetMgC, xAxis, yAxis, curMap, tgtLam,
 			w.gate, w.cfg.Settings, w.session.MaxFuelStepPct,
@@ -325,10 +393,12 @@ func (w *Widget) buildUI() {
 		if err := w.session.RevertAllToFlash(); err != nil {
 			w.appendConsole("Revert error: " + err.Error())
 		} else {
-			w.seeder.modified = false
-			w.appendConsole("Reverted all modified symbols in SRAM back to original_bin.")
+			w.clamp.modified = false
+			w.clamp.clampedTarget = 0
+			w.appendConsole("Reverted all modified symbols in SRAM (including AirCtrlCal.m_MaxAirTab) back to original_bin.")
 		}
 		w.refreshUI()
+		w.focusSelf()
 	})
 
 	saveShadowBtn := widget.NewButtonWithIcon("Save Shadow .bin...", theme.DocumentSaveIcon(), func() {
@@ -338,10 +408,10 @@ func (w *Widget) buildUI() {
 	})
 	saveShadowBtn.Importance = widget.HighImportance
 
-	// Pedal Map Seeder panel
+	// Airmass Ceiling Clamp panel (AirCtrlCal.m_MaxAirTab)
 	w.colsEntry = widget.NewEntry()
-	w.colsEntry.SetText("600, 750, 900, 1050, 1150")
-	w.activeColLabel = widget.NewLabelWithStyle("Target: 600 mg/c (1/5)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+	w.colsEntry.SetText("660, 720, 780, 840, 900, 1050, 1300")
+	w.activeColLabel = widget.NewLabelWithStyle("Target: 660 mg/c (1/7)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
 	applyColsBtn := widget.NewButton("Set Sequence", func() {
 		parts := strings.Split(w.colsEntry.Text, ",")
@@ -357,13 +427,18 @@ func (w *Widget) buildUI() {
 			w.appendConsole(fmt.Sprintf("Updated target airmass sequence (%d columns)", len(cols)))
 			w.refreshUI()
 		}
+		w.focusSelf()
 	})
+	w.colsEntry.OnSubmitted = func(string) {
+		applyColsBtn.OnTapped()
+	}
 	fromFuelAxisBtn := widget.NewButton("From BFuelCal.AirXSP", func() {
 		if fw := w.session.ShadowFW(); fw != nil {
 			if s := fw.GetByName("BFuelCal.AirXSP"); s != nil {
 				w.loadAxisIntoColumns(s.Float64s())
 			}
 		}
+		w.focusSelf()
 	})
 	fromBoostAxisBtn := widget.NewButton("From BoostCal.SetLoadXSP", func() {
 		if fw := w.session.ShadowFW(); fw != nil {
@@ -371,35 +446,38 @@ func (w *Widget) buildUI() {
 				w.loadAxisIntoColumns(s.Float64s())
 			}
 		}
+		w.focusSelf()
 	})
-	seedNowBtn := widget.NewButtonWithIcon("Clamp Pedal Map to Target", theme.UploadIcon(), func() {
+	clampNowBtn := widget.NewButtonWithIcon("Clamp MaxAirTab to Target", theme.UploadIcon(), func() {
 		w.refreshWriter()
 		w.session.Arm()
-		if err := w.seeder.ClampPedalMap(w.stepper.CurrentTargetMgC()); err != nil {
-			w.appendConsole("Pedal clamp error: " + err.Error())
+		if err := w.clamp.ClampMaxAirTab(w.stepper.CurrentTargetMgC()); err != nil {
+			w.appendConsole("MaxAirTab clamp error: " + err.Error())
 		} else {
-			w.appendConsole(fmt.Sprintf("Clamped PedalMapCal.m_RequestMap ceiling to %.0f mg/c", w.stepper.CurrentTargetMgC()))
+			w.appendConsole(fmt.Sprintf("Clamped AirCtrlCal.m_MaxAirTab ceiling to <= %.0f mg/c (32-byte SRAM verified)", w.stepper.CurrentTargetMgC()))
 		}
 		w.refreshUI()
+		w.focusSelf()
 	})
-	restorePedalBtn := widget.NewButtonWithIcon("Restore Original Pedal Map", theme.ViewRefreshIcon(), func() {
+	restoreMaxAirBtn := widget.NewButtonWithIcon("Restore Original MaxAirTab", theme.ViewRefreshIcon(), func() {
 		w.refreshWriter()
 		w.session.Arm()
-		if err := w.seeder.RestoreOriginalMap(); err != nil {
-			w.appendConsole("Restore pedal error: " + err.Error())
+		if err := w.clamp.RestoreOriginalMaxAirTab(); err != nil {
+			w.appendConsole("Restore MaxAirTab error: " + err.Error())
 		} else {
-			w.appendConsole("Restored original PedalMapCal.m_RequestMap.")
+			w.appendConsole("Restored original AirCtrlCal.m_MaxAirTab to SRAM (verified).")
 		}
 		w.refreshUI()
+		w.focusSelf()
 	})
 
-	seederPanel := container.NewVBox(
-		widget.NewLabelWithStyle("Pedal Map Ceiling Clamp (PedalMapCal.m_RequestMap)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+	clampPanel := container.NewVBox(
+		widget.NewLabelWithStyle("Airmass Ceiling Clamp (AirCtrlCal.m_MaxAirTab)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		container.NewBorder(nil, nil, widget.NewLabel("Targets (mg/c):"),
 			container.NewHBox(applyColsBtn, fromFuelAxisBtn, fromBoostAxisBtn),
 			w.colsEntry,
 		),
-		container.NewHBox(w.activeColLabel, seedNowBtn, restorePedalBtn),
+		container.NewHBox(w.activeColLabel, clampNowBtn, restoreMaxAirBtn),
 	)
 
 	// Keyboard-driven Stepper controls (every button displays its exact key hint)
@@ -509,6 +587,7 @@ func (w *Widget) buildUI() {
 		} else {
 			w.stepper.Mode = ModeFuel
 		}
+		w.focusSelf()
 	}
 
 	w.consoleLbl = widget.NewLabel("Live Tune console ready. Press [Enter] to begin.")
@@ -522,7 +601,7 @@ func (w *Widget) buildUI() {
 	topBar := container.NewVBox(
 		container.NewHBox(w.stateLabel, gearPill, syncBadge, w.confirmGearCheck, revertBtn, saveShadowBtn),
 		widget.NewSeparator(),
-		seederPanel,
+		clampPanel,
 		widget.NewSeparator(),
 		keyBar,
 		widget.NewSeparator(),
@@ -587,26 +666,34 @@ func (w *Widget) refreshUI() {
 	w.syncBadgeBg.Refresh()
 	w.syncBadgeText.Refresh()
 
-	// Update Gear/Torque pill from live sample
+	// Update Gear/Torque pill from live sample.
+	// During REVIEW_DELTAS / UPLOAD_SRAM, being parked (P/N or v < 5 km/h) is
+	// safe and expected — HOLD only gates pull capture, never SRAM upload.
 	w.mu.Lock()
 	ls := w.liveSample
 	w.mu.Unlock()
-	gr := w.gate.EvaluateSample(SampleGateInput{
-		HasGearChannel:  ls.HasGear,
-		GearCode:        ls.GearCode,
-		HasActiveAirDem: ls.HasActiveAirDem,
-		ActiveAirDem:    ls.ActiveAirDem,
-		TargetMgC:       w.stepper.CurrentTargetMgC(),
-		RPM:             ls.RPM,
-	})
-	w.gearPillText.Text = string(gr.Decision)
-	switch gr.Decision {
-	case GatePassLockup, GatePassUnlocked:
+	if (w.stepper.State == StateReviewDeltas || w.stepper.State == StateUploadSRAM) &&
+		(ls.GearCode == 3 || (ls.HasVehicleSpeed && ls.VehicleSpeed < 5.0)) {
+		w.gearPillText.Text = "READY TO UPLOAD (Parked)"
 		w.gearPillBg.FillColor = color.RGBA{0x1F, 0x7A, 0x3A, 0xFF}
-	case GateWarnSlip:
-		w.gearPillBg.FillColor = color.RGBA{0xB8, 0x73, 0x00, 0xFF}
-	default:
-		w.gearPillBg.FillColor = color.RGBA{0x9E, 0x2A, 0x2B, 0xFF}
+	} else {
+		gr := w.gate.EvaluateSample(SampleGateInput{
+			HasGearChannel:  ls.HasGear,
+			GearCode:        ls.GearCode,
+			HasActiveAirDem: ls.HasActiveAirDem,
+			ActiveAirDem:    ls.ActiveAirDem,
+			TargetMgC:       w.stepper.CurrentTargetMgC(),
+			RPM:             ls.RPM,
+		})
+		w.gearPillText.Text = string(gr.Decision)
+		switch gr.Decision {
+		case GatePassLockup, GatePassUnlocked:
+			w.gearPillBg.FillColor = color.RGBA{0x1F, 0x7A, 0x3A, 0xFF}
+		case GateWarnSlip:
+			w.gearPillBg.FillColor = color.RGBA{0xB8, 0x73, 0x00, 0xFF}
+		default:
+			w.gearPillBg.FillColor = color.RGBA{0x9E, 0x2A, 0x2B, 0xFF}
+		}
 	}
 	w.gearPillBg.Refresh()
 	w.gearPillText.Refresh()
@@ -616,8 +703,12 @@ func (w *Widget) refreshUI() {
 	if fp.KnockBlocked {
 		w.fuelSummaryLbl.SetText("BLOCKED: " + fp.KnockReason)
 	} else if fp.ValidSamples > 0 || fp.UpdatedCells > 0 {
-		w.fuelSummaryLbl.SetText(fmt.Sprintf("Valid samples: %d | Updated cells: %d | Rejected (Gear: %d, Slip: %d, TrqLim: %d)",
-			fp.ValidSamples, fp.UpdatedCells, fp.RejectedGear, fp.RejectedSlip, fp.RejectedTrqLim))
+		summary := fmt.Sprintf("Valid samples: %d | Updated cells: %d | Rejected (Gear: %d, Slip: %d, TrqLim: %d)",
+			fp.ValidSamples, fp.UpdatedCells, fp.RejectedGear, fp.RejectedSlip, fp.RejectedTrqLim)
+		if fp.KnockWarning != "" {
+			summary += " | ⚠ " + fp.KnockWarning
+		}
+		w.fuelSummaryLbl.SetText(summary)
 		var sb strings.Builder
 		for i, d := range fp.Deltas {
 			if math.Abs(d) > 1e-6 {
@@ -669,6 +760,7 @@ func (w *Widget) subscribeEbus() {
 	sub("ActualIn.T_Engine", func(v float64) { w.liveSample.TEngine = v })
 	sub("ActualIn.T_AirInlet", func(v float64) { w.liveSample.TAirInlet = v })
 	sub("FCut.CutStatus", func(v float64) { w.liveSample.FCut = v })
+	sub("In.v_Vehicle", func(v float64) { w.liveSample.VehicleSpeed = v; w.liveSample.HasVehicleSpeed = true })
 	sub("Lambda.LambdaInt", func(v float64) { w.liveSample.LambdaInt = v })
 	sub("Lambda.External", func(v float64) { w.liveSample.LambdaExternal = v })
 	sub("IgnProt.fi_Offset", func(v float64) { w.liveSample.IgnOffset = v })

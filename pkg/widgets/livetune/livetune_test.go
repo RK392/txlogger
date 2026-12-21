@@ -34,15 +34,12 @@ func newFakeOpenT7FW() *fakeLiveFW {
 		col.Add(sym)
 	}
 
-	// PedalMapCal.m_RequestMap: 4 pedal rows x 4 RPM cols (16 uint16 values)
-	add("PedalMapCal.n_EngineMap", 0x00F00100, symbol.KONST, 1.0, []float64{1000, 2000, 3000, 4000})
-	add("PedalMapCal.X_PedalMap", 0x00F00110, symbol.KONST, 1.0, []float64{0, 33, 66, 100})
-	add("PedalMapCal.m_RequestMap", 0x00F00120, symbol.KONST, 1.0, []float64{
-		100, 100, 100, 100, // row 0
-		300, 350, 400, 420, // row 1
-		700, 750, 800, 820, // row 2 (top-2)
-		900, 950, 1000, 1020, // row 3 (top-1)
-	})
+	// AirCtrlCal.m_MaxAirTab: 16 x uint16 = 32 bytes (stock ceiling 1450 mg/c)
+	maxAirVals := make([]float64, 16)
+	for i := range maxAirVals {
+		maxAirVals[i] = 1450
+	}
+	add("AirCtrlCal.m_MaxAirTab", 0x00F00120, symbol.KONST, 1.0, maxAirVals)
 
 	// BFuelCal.Map: 2x2
 	add("BFuelCal.AirXSP", 0x00F00200, symbol.KONST, 1.0, []float64{500, 900})
@@ -180,6 +177,7 @@ func TestGearAndTorqueGate(t *testing.T) {
 		manIdx  int
 	}{
 		{2, -1, false, 0},
+		{3, 0, false, -1},
 		{5, 1, false, 1}, {21, 1, false, 1},
 		{6, 2, false, 2}, {22, 2, false, 2},
 		{7, 3, false, 3}, {27, 3, false, 3},
@@ -211,16 +209,24 @@ func TestGearAndTorqueGate(t *testing.T) {
 		t.Errorf("G4 Lockup 1300 mg/c = %+v, want HOLD TORQUE_CAP_SLIP_GEAR", r)
 	}
 
-	// Gear 2 (6) below 320 Nm cap (900 mg/c -> 290.3 Nm < 320 Nm) -> PASS Unlocked
-	r = gate.EvaluateSample(SampleGateInput{HasGearChannel: true, GearCode: 6, TargetMgC: 900, RPM: 3500})
-	if !r.Accepted || r.Decision != GatePassUnlocked {
-		t.Errorf("G2 (6) 900 mg/c = %+v, want PASS Unlocked", r)
+	// P/N (3), Reverse (2), Gear 1 (5), Gear 2 (6) -> HOLD (Torque Cap / Low Gear)
+	for _, lowCode := range []int{2, 3, 5, 6} {
+		r = gate.EvaluateSample(SampleGateInput{HasGearChannel: true, GearCode: lowCode, TargetMgC: 660, RPM: 2500})
+		if r.Accepted || r.Decision != GateHoldTorqueCap {
+			t.Errorf("low gear code %d = %+v, want HOLD (Torque Cap / Low Gear)", lowCode, r)
+		}
 	}
 
-	// Gear 2 (6) above 320 Nm cap (1050 mg/c -> 338.7 Nm >= 320 Nm) -> REJECT TORQUE_CAP_SLIP_GEAR
-	r = gate.EvaluateSample(SampleGateInput{HasGearChannel: true, GearCode: 6, TargetMgC: 1050, RPM: 3500})
+	// Gear 3 unlocked (7) below 350 Nm cap (900 mg/c -> 290.3 Nm < 350 Nm) -> PASS Unlocked
+	r = gate.EvaluateSample(SampleGateInput{HasGearChannel: true, GearCode: 7, TargetMgC: 900, RPM: 3500})
+	if !r.Accepted || r.Decision != GatePassUnlocked {
+		t.Errorf("G3 unlocked (7) 900 mg/c = %+v, want PASS Unlocked", r)
+	}
+
+	// Gear 3 unlocked (7) above 350 Nm cap (1150 mg/c -> 371 Nm >= 350 Nm) -> REJECT TORQUE_CAP_SLIP_GEAR
+	r = gate.EvaluateSample(SampleGateInput{HasGearChannel: true, GearCode: 7, TargetMgC: 1150, RPM: 3500})
 	if r.Accepted || r.RejectReason != RejectTorqueCapSlip || r.Decision != GateHoldTorqueCap {
-		t.Errorf("G2 (6) 1050 mg/c = %+v, want HOLD TORQUE_CAP_SLIP_GEAR", r)
+		t.Errorf("G3 unlocked (7) 1150 mg/c = %+v, want HOLD TORQUE_CAP_SLIP_GEAR", r)
 	}
 
 	// Mid-pull slip transitions (11->7, 12->8, 13->9) -> SLIP_DETECTED
@@ -233,12 +239,26 @@ func TestGearAndTorqueGate(t *testing.T) {
 		}
 	}
 
-	// Secondary limiter check: ECMStat.ST_ActiveAirDem = 23 (Automatic Gearbox Lim) rejects even in lockup
-	r = gate.EvaluateSample(SampleGateInput{
-		HasGearChannel: true, GearCode: 11, HasActiveAirDem: true, ActiveAirDem: 23, TargetMgC: 900, RPM: 3500,
-	})
-	if r.Accepted || r.RejectReason != RejectTorqueLimited {
-		t.Errorf("ActiveAirDem=23 = %+v, want TORQUE_LIMITED", r)
+	// Secondary limiter check: unexpected limiters (21 TCM, 23 Auto Gearbox, 50 Knock, 61/62 Tip-in/out, 70 FCut) reject even in lockup
+	for _, limCode := range []int{21, 23, 50, 61, 62, 70} {
+		r = gate.EvaluateSample(SampleGateInput{
+			HasGearChannel: true, GearCode: 11, HasActiveAirDem: true, ActiveAirDem: limCode, TargetMgC: 900, RPM: 3500,
+		})
+		if r.Accepted || r.RejectReason != RejectTorqueLimited {
+			t.Errorf("ActiveAirDem=%d = %+v, want TORQUE_LIMITED", limCode, r)
+		}
+	}
+
+	// Intentional AirCtrlCal.m_MaxAirTab clamp codes (52, 54, 55) must be ACCEPTED in gears 7, 8, 9, 11, 12, 13
+	for _, clampCode := range []int{52, 54, 55} {
+		for _, gearCode := range []int{7, 8, 9, 11, 12, 13} {
+			r = gate.EvaluateSample(SampleGateInput{
+				HasGearChannel: true, GearCode: gearCode, HasActiveAirDem: true, ActiveAirDem: clampCode, TargetMgC: 660, RPM: 3000,
+			})
+			if !r.Accepted {
+				t.Errorf("ActiveAirDem=%d gear=%d = %+v, want ACCEPTED", clampCode, gearCode, r)
+			}
+		}
 	}
 
 	// Missing In.X_ActualGear channel -> GEAR CHANNEL MISSING warning & rejected until confirmed
@@ -253,63 +273,62 @@ func TestGearAndTorqueGate(t *testing.T) {
 	}
 }
 
-// Test 3: Pedal map ceiling clamp and restore round-trip (original_bin untouched).
-func TestPedalMapClampAndRestore(t *testing.T) {
+// Test 3: AirCtrlCal.m_MaxAirTab ceiling clamp (32 bytes) and restore round-trip
+// with SRAM read-back verification (original_bin untouched).
+func TestMaxAirTabClampAndRestore(t *testing.T) {
 	origBytes := []byte{0xAA, 0xBB, 0xCC, 0xDD}
 	fw := newFakeOpenT7FW()
 	writer := newFakeRAMWriter(0)
 	s := NewSession("stock.bin", origBytes, fw, writer, nil)
 	s.sleepFn = func(time.Duration) {}
 
-	seeder := NewPedalSeeder(s)
-	sym := fw.GetByName(PedalMapSymbol)
+	clamp := NewMaxAirClamp(s)
+	sym := fw.GetByName(MaxAirTabSymbol)
 	before := sym.Float64s()
-
-	// Clamp to 750 mg/c: cells <= 750 stay untouched; cells > 750 (800, 820, 900, 950, 1000, 1020) clamp to 750
-	if err := seeder.ClampPedalMap(750); err != nil {
-		t.Fatalf("ClampPedalMap(750): %v", err)
+	if len(before) != 16 || sym.Length != 32 {
+		t.Fatalf("expected 16 elements (32 bytes), got %d elements (%d bytes)", len(before), sym.Length)
 	}
-	if !seeder.IsModified() {
-		t.Fatal("expected seeder.IsModified() == true")
+
+	// Clamp to 660 mg/c: writes [660, 660, ..., 660] (32 bytes) and verifies readback
+	if err := clamp.ClampMaxAirTab(660); err != nil {
+		t.Fatalf("ClampMaxAirTab(660): %v", err)
+	}
+	if !clamp.IsModified() {
+		t.Fatal("expected clamp.IsModified() == true")
 	}
 
 	clamped := sym.Float64s()
-	for i, origVal := range before {
-		want := origVal
-		if want > 750 {
-			want = 750
-		}
-		if clamped[i] != want {
-			t.Errorf("clamped[%d] = %v, want %v (orig %v)", i, clamped[i], want, origVal)
+	for i, v := range clamped {
+		if v != 660 {
+			t.Errorf("clamped[%d] = %v, want 660", i, v)
 		}
 	}
+	if gotRAM := writer.ram[sym.Address]; len(gotRAM) != 32 {
+		t.Fatalf("SRAM write len = %d, want 32", len(gotRAM))
+	}
 
-	// Raising ceiling to 950 mg/c should uncover original values up to 950 (clamping only 1000 and 1020)
-	if err := seeder.ClampPedalMap(950); err != nil {
-		t.Fatalf("ClampPedalMap(950): %v", err)
+	// Raising ceiling above flash (e.g. 1600 mg/c) never raises above original 1450
+	if err := clamp.ClampMaxAirTab(1600); err != nil {
+		t.Fatalf("ClampMaxAirTab(1600): %v", err)
 	}
 	raised := sym.Float64s()
-	for i, origVal := range before {
-		want := origVal
-		if want > 950 {
-			want = 950
-		}
-		if raised[i] != want {
-			t.Errorf("raised[%d] = %v, want %v (orig %v)", i, raised[i], want, origVal)
+	for i, v := range raised {
+		if v != 1450 {
+			t.Errorf("raised[%d] = %v, want 1450 (capped at flash)", i, v)
 		}
 	}
 
-	// Restore full original pedal map
-	if err := seeder.RestoreOriginalMap(); err != nil {
-		t.Fatalf("RestoreOriginalMap: %v", err)
+	// Restore full original AirCtrlCal.m_MaxAirTab ([1450, ..., 1450])
+	if err := clamp.RestoreOriginalMaxAirTab(); err != nil {
+		t.Fatalf("RestoreOriginalMaxAirTab: %v", err)
 	}
-	if seeder.IsModified() {
-		t.Fatal("expected seeder.IsModified() == false after restore")
+	if clamp.IsModified() {
+		t.Fatal("expected clamp.IsModified() == false after restore")
 	}
 	restored := sym.Float64s()
 	for i := range before {
-		if restored[i] != before[i] {
-			t.Errorf("restored[%d] = %v, want %v", i, restored[i], before[i])
+		if restored[i] != 1450 {
+			t.Errorf("restored[%d] = %v, want 1450", i, restored[i])
 		}
 	}
 	// original_bin must remain completely untouched
@@ -321,14 +340,15 @@ func TestPedalMapClampAndRestore(t *testing.T) {
 // Test 4: Keyboard stepper state transitions confirming zero auto-advance.
 func TestKeyboardStepperZeroAutoAdvance(t *testing.T) {
 	st := NewStepper([]float64{600, 750, 900})
-	seededTargets := []float64{}
+	clampedTargets := []float64{}
 	uploadCalls := 0
 	failNextUpload := false
-	pedalMod := false
+	maxAirMod := false
+	restoredOnEsc := false
 
-	st.OnSeedPedal = func(target float64) error {
-		seededTargets = append(seededTargets, target)
-		pedalMod = true
+	st.OnClampMaxAir = func(target float64) error {
+		clampedTargets = append(clampedTargets, target)
+		maxAirMod = true
 		return nil
 	}
 	st.OnUploadSRAM = func() error {
@@ -339,7 +359,14 @@ func TestKeyboardStepperZeroAutoAdvance(t *testing.T) {
 		}
 		return nil
 	}
-	st.OnEscapeDisarm = func() bool { return pedalMod }
+	st.OnEscapeDisarm = func() (error, bool) {
+		was := maxAirMod
+		if maxAirMod {
+			maxAirMod = false
+			restoredOnEsc = true
+		}
+		return nil, was
+	}
 
 	// Start in SELECT_COLUMN @ 600 mg/c
 	if st.State != StateSelectColumn || st.CurrentTargetMgC() != 600 {
@@ -356,16 +383,16 @@ func TestKeyboardStepperZeroAutoAdvance(t *testing.T) {
 		t.Fatalf("after Down: state=%s target=%v, want SELECT_COLUMN 600", st.State, st.CurrentTargetMgC())
 	}
 
-	// Enter -> SEED_PEDAL_ROWS (does NOT seed yet until second Enter)
+	// Enter -> CLAMP_MAX_AIR (does NOT clamp yet until second Enter)
 	st.HandleKey(KeyEnter)
-	if st.State != StateSeedPedalRows || len(seededTargets) != 0 {
-		t.Fatalf("after 1st Enter: state=%s seeded=%v", st.State, seededTargets)
+	if st.State != StateClampMaxAir || len(clampedTargets) != 0 {
+		t.Fatalf("after 1st Enter: state=%s clamped=%v", st.State, clampedTargets)
 	}
 
-	// Enter -> seeds pedal rows & enters CAPTURE_PULL
+	// Enter -> clamps AirCtrlCal.m_MaxAirTab & enters CAPTURE_PULL
 	st.HandleKey(KeyEnter)
-	if st.State != StateCapturePull || len(seededTargets) != 1 || seededTargets[0] != 600 {
-		t.Fatalf("after 2nd Enter: state=%s seeded=%v", st.State, seededTargets)
+	if st.State != StateCapturePull || len(clampedTargets) != 1 || clampedTargets[0] != 600 {
+		t.Fatalf("after 2nd Enter: state=%s clamped=%v", st.State, clampedTargets)
 	}
 
 	// Enter -> finishes capture & enters REVIEW_DELTAS
@@ -413,10 +440,10 @@ func TestKeyboardStepperZeroAutoAdvance(t *testing.T) {
 			st.State, st.ColIdx, st.CurrentTargetMgC())
 	}
 
-	// Esc disarms and sets PromptRestorePedal when pedal rows were modified
+	// Esc restores AirCtrlCal.m_MaxAirTab and disarms cleanly
 	st.HandleKey(KeyEscape)
-	if st.State != StateSelectColumn || !st.PromptRestorePedal {
-		t.Fatalf("after Esc: state=%s promptRestore=%v", st.State, st.PromptRestorePedal)
+	if st.State != StateSelectColumn || !restoredOnEsc || st.PromptRestoreMaxAir {
+		t.Fatalf("after Esc: state=%s restored=%v promptRestore=%v", st.State, restoredOnEsc, st.PromptRestoreMaxAir)
 	}
 	if uploadCalls != 2 {
 		t.Errorf("uploadCalls = %d, want 2", uploadCalls)
@@ -453,5 +480,50 @@ func TestBoostProposalEU0DScaling(t *testing.T) {
 	folded := ComputeLiveBoostProposal(samples, 900, setLoadX, rpmY, curReg, gate, matrixbuilder.DefaultTuningSettings(), 0.60, true, 3.0)
 	if math.Abs(folded.ProposedRegMap[0]-52.4) > 1e-6 {
 		t.Errorf("IFac-folded ProposedRegMap[0] = %.2f%%, want 52.40%%", folded.ProposedRegMap[0])
+	}
+}
+
+func TestKnockFilterActivePullAndFuelPolicy(t *testing.T) {
+	gate := DefaultGearGateConfig()
+	settings := matrixbuilder.DefaultTuningSettings()
+	settings.EnableWidebandLagShift = false
+	settings.MinValidSamplesOL = 3
+
+	// Parked -7.3° shift retard (AirDem=12, Pedal=0, v=0) + isolated 1-tick -10.0°
+	// adaptation pulse (returns in 33ms, zero KnkCnt increment) must NOT flag knock.
+	cleanPull := []PullSample{
+		{TimeSec: 0.00, RPM: 850, MAF: 190, PedalOut: 0, VehicleSpeed: 0, HasVehicleSpeed: true, ActiveAirDem: 12, HasActiveAirDem: true, IgnOffset: -7.3, HasGear: true, GearCode: 3},
+		{TimeSec: 1.00, RPM: 2780, MAF: 660, PedalOut: 75, VehicleSpeed: 65, HasVehicleSpeed: true, IgnOffset: 0.0, LambdaExternal: 0.95, HasGear: true, GearCode: 11, TEngine: 85},
+		{TimeSec: 1.033, RPM: 2780, MAF: 660, PedalOut: 75, VehicleSpeed: 66, HasVehicleSpeed: true, IgnOffset: -10.0, LambdaExternal: 0.95, HasGear: true, GearCode: 11, TEngine: 85}, // 1-tick adaptation pulse
+		{TimeSec: 1.066, RPM: 2780, MAF: 660, PedalOut: 75, VehicleSpeed: 67, HasVehicleSpeed: true, IgnOffset: 0.0, LambdaExternal: 0.95, HasGear: true, GearCode: 11, TEngine: 85},
+		{TimeSec: 1.100, RPM: 2780, MAF: 660, PedalOut: 75, VehicleSpeed: 68, HasVehicleSpeed: true, IgnOffset: 0.0, LambdaExternal: 0.95, HasGear: true, GearCode: 11, TEngine: 85},
+	}
+	ka := AnalyzePullKnock(cleanPull, 660, -0.5, -4.0)
+	if ka.AnyKnock || ka.SevereKnock {
+		t.Fatalf("expected parked retard & isolated -10° pulse to be ignored, got %+v", ka)
+	}
+
+	// Mild active-pull knock (-1.2°) in Fuel mode: enrichment (+delta) is allowed with warning.
+	mildKnock := append([]PullSample(nil), cleanPull...)
+	mildKnock[3].IgnOffset = -1.2
+	mildKnock = append(mildKnock, PullSample{TimeSec: 1.133, RPM: 2780, MAF: 660, PedalOut: 75, VehicleSpeed: 69, HasVehicleSpeed: true, IgnOffset: 0.0, LambdaExternal: 0.96, HasGear: true, GearCode: 11, TEngine: 85})
+	fp := ComputeLiveFuelProposal(mildKnock, 660, []float64{660}, []float64{2780}, []float64{1.09}, []float64{0.91}, gate, settings, 5.0)
+	if fp.KnockBlocked {
+		t.Fatalf("expected Fuel enrichment to NOT be blocked on mild knock, got reason=%q", fp.KnockReason)
+	}
+	if fp.KnockWarning == "" {
+		t.Error("expected non-blocking KnockWarning on mild knock")
+	}
+	if fp.Deltas[0] <= 0 {
+		t.Errorf("expected positive enrichment delta, got %+.2f", fp.Deltas[0])
+	}
+
+	// Severe active-pull knock (-4.5°) in Fuel mode MUST block.
+	severeKnock := append([]PullSample(nil), cleanPull...)
+	severeKnock[3].IgnOffset = -4.5
+	severeKnock[4].IgnOffset = -4.5
+	fpSev := ComputeLiveFuelProposal(severeKnock, 660, []float64{660}, []float64{2780}, []float64{1.09}, []float64{0.91}, gate, settings, 5.0)
+	if !fpSev.KnockBlocked {
+		t.Fatal("expected severe knock (< -4.0°) to hard-block Fuel upload")
 	}
 }

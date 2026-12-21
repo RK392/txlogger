@@ -320,3 +320,25 @@ func TestCalculateFuelAdjustment_FlexFuelDeblend(t *testing.T) {
 	}
 }
 
+func TestAutoTargetLambdaForAxesAndBinTarget(t *testing.T) {
+	xAxis := []float64{600, 660, 720, 780, 840, 900, 1050, 1400}
+	yAxis := []float64{2780}
+	mask := []bool{true, false, false, false, false, false, false, false}
+
+	got := AutoTargetLambdaForAxes(xAxis, yAxis, mask)
+	want := []float64{1.00, 0.91, 0.89, 0.87, 0.85, 0.83, 0.80, 0.78}
+	for i := range want {
+		if math.Abs(got[i]-want[i]) > 1e-6 {
+			t.Errorf("AutoTargetLambda[%d] (%.0f mg/c) = %.3f, want %.3f", i, xAxis[i], got[i], want[i])
+		}
+	}
+
+	binTgt := BinTargetLambda([]float64{1.00, 1.09, 1.15, 1.20, 1.25, 1.25, 1.25, 1.30}, mask)
+	if binTgt[0] != 1.000 {
+		t.Errorf("closed-loop BinTargetLambda[0] = %.3f, want 1.000", binTgt[0])
+	}
+	if math.Abs(binTgt[1]-math.Round((1.0/1.09)*1000)/1000) > 1e-6 {
+		t.Errorf("open-loop BinTargetLambda[1] = %.3f, want %.3f", binTgt[1], math.Round((1.0/1.09)*1000)/1000)
+	}
+}
+

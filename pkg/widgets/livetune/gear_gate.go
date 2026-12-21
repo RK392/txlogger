@@ -23,6 +23,8 @@ func DecodeT7AutoGear(code int) GearInfo {
 	switch code {
 	case 2:
 		return GearInfo{Code: code, Label: "Reverse", GearNumber: -1, Lockup: false, ManLimIdx: 0}
+	case 3:
+		return GearInfo{Code: code, Label: "Park / Neutral", GearNumber: 0, Lockup: false, ManLimIdx: -1}
 	case 5, 21:
 		return GearInfo{Code: code, Label: "Gear 1 (Unlocked)", GearNumber: 1, Lockup: false, ManLimIdx: 1}
 	case 6, 22:
@@ -59,18 +61,38 @@ func IsSlipTransition(prevCode, currCode int) bool {
 	}
 }
 
+// IsMaxAirClampLimiter reports whether an ECMStat.ST_ActiveAirDem code indicates
+// T7's intentional max-airmass ceiling clamp (AirCtrlCal.m_MaxAirTab / max air
+// limiter, codes 52, 54, 55), which must NOT trigger HOLD during pull capture.
+func IsMaxAirClampLimiter(activeAirDem int) bool {
+	switch activeAirDem {
+	case 52, 54, 55:
+		return true
+	default:
+		return false
+	}
+}
+
 // IsTorqueOrGearboxLimiter reports whether an ECMStat.ST_ActiveAirDem code
-// indicates an active engine torque or gearbox torque limiter in T7.
+// indicates an unexpected torque, TCM, knock, tip-in/out, or FCut limiter in T7.
+// Intentional AirCtrlCal.m_MaxAirTab ceiling codes (52, 54, 55) return false.
 func IsTorqueOrGearboxLimiter(activeAirDem int) bool {
+	if IsMaxAirClampLimiter(activeAirDem) {
+		return false
+	}
 	switch activeAirDem {
 	case 20, // Max Engine Torque
-		21, // Traction Control
+		21, // Traction Control / TCM Limit
 		22, // Manual Gearbox Limit
 		23, // Automatic Gearbox Lim
 		24, // Stall Limit
 		25, // Special Mode
 		26, // Reverse Limit (Auto)
-		29: // Diff Prot (Automatic)
+		29, // Diff Prot (Automatic)
+		50, // Knock Airmass Limit
+		61, // Tip-In Airmass Limit
+		62, // Tip-Out Airmass Limit
+		70: // Fuel Cut (FCut)
 		return true
 	default:
 		return false
@@ -306,13 +328,13 @@ func (g GearGateConfig) EvaluateSample(in SampleGateInput) SampleGateResult {
 	}
 
 	// Unlocked gears (5/21, 6/22, 7/27, 8/28, 9/29):
-	// Gear 1 (5/21) is rejected as low gear unless strictly below cap; for 6/7/8/9
-	// strictly below that gear's TorqueCal.M_ManGearLim value.
+	// Gears 1 and 2 (codes 5/21, 6/22) are held as low-gear hold; gears 3–5
+	// (codes 7/27, 8/28, 9/29) are valid when strictly below TorqueCal.M_ManGearLim.
 	var capNm float64
 	if gear.ManLimIdx >= 0 && gear.ManLimIdx < len(g.MManGearLim) {
 		capNm = g.MManGearLim[gear.ManLimIdx]
 	}
-	if gear.GearNumber == 1 {
+	if gear.GearNumber < 3 {
 		return SampleGateResult{
 			Accepted:      false,
 			Decision:      GateHoldTorqueCap,
