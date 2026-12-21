@@ -343,7 +343,9 @@ func (mw *MainWindow) showPatchDiffPreviewDialog(val *tuningpack.ValidationResul
 			return
 		}
 		defaultDst := tuningpack.DefaultPatchedFilename(mw.filename, time.Now())
-		widgets.SaveFile(func(dst string) {
+		dir := mw.dialogDir(settings.PrefsDialogDirOpenBin, defaultBinDir)
+		widgets.SaveFileInDir(dir, func(dst string) {
+			mw.rememberDialogDir(settings.PrefsDialogDirOpenBin, dst)
 			// Guard against silently overwriting the source binary
 			if mw.filename != "" && strings.EqualFold(filepath.Clean(dst), filepath.Clean(mw.filename)) {
 				mw.Error(fmt.Errorf("refusing to overwrite the source binary (%s); please choose a new filename", dst))
