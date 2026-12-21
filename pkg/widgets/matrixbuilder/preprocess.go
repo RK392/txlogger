@@ -157,6 +157,13 @@ func AlignWidebandSeries(times, maf, rpm, lambdaExt []float64, cfg TuningSetting
 // loaded logs, measures the delay until Lambda.External crosses 1.20, and fits
 // tau = tau_sensor + k_exhaust / m_dot_air.
 func AutoCalibrateWidebandLag(files []LogFileData, cfg TuningSettings) (tauSensor, kExhaust float64, pairs int, err error) {
+	return AutoCalibrateWidebandLagWithSeries(files, cfg, "")
+}
+
+// AutoCalibrateWidebandLagWithSeries is like AutoCalibrateWidebandLag but
+// prefers widebandSeries when non-empty (falling back to Lambda.External,
+// DisplProt.LambdaScanner, Lambda.ADScanner).
+func AutoCalibrateWidebandLagWithSeries(files []LogFileData, cfg TuningSettings, widebandSeries string) (tauSensor, kExhaust float64, pairs int, err error) {
 	maxSearch := cfg.MaxLagClampSec
 	if maxSearch <= 0 {
 		maxSearch = 1.5
@@ -167,7 +174,13 @@ func AutoCalibrateWidebandLag(files []LogFileData, cfg TuningSettings) (tauSenso
 			continue
 		}
 		fcut := firstSeries(f.Series, "FCut.CutStatus")
-		lam := firstSeries(f.Series, "Lambda.External", "Lambda.ADScanner")
+		var lam []float64
+		if widebandSeries != "" {
+			lam = f.Series[widebandSeries]
+		}
+		if len(lam) < f.N {
+			lam = firstSeries(f.Series, "Lambda.External", "DisplProt.LambdaScanner", "Lambda.ADScanner")
+		}
 		maf := firstSeries(f.Series, "MAF.m_AirInlet")
 		rpm := firstSeries(f.Series, "ActualIn.n_Engine", "In.n_Engine")
 		if len(fcut) < f.N || len(lam) < f.N || len(maf) < f.N || len(rpm) < f.N {
@@ -468,8 +481,8 @@ func PreprocessAndBinFuelData(
 		}
 
 		zArr := f.Series[zSeries]
-		if len(zArr) < f.N && isOLSeries {
-			zArr = firstSeries(f.Series, "Lambda.External", "Lambda.ADScanner")
+		if len(zArr) < f.N && isOLSeries && zSeries == "" {
+			zArr = firstSeries(f.Series, "Lambda.External", "DisplProt.LambdaScanner", "Lambda.ADScanner")
 		}
 		if len(zArr) < f.N {
 			continue
@@ -484,7 +497,12 @@ func PreprocessAndBinFuelData(
 		tInj := firstSeries(f.Series, "BFuelProt.t_InjActual")
 		ignOff := firstSeries(f.Series, "IgnProt.fi_Offset")
 		uBatt := firstSeries(f.Series, "ActualIn.U_Batt", "In.U_Battery")
-		lamExt := firstSeries(f.Series, "Lambda.External", "Lambda.ADScanner")
+		var lamExt []float64
+		if isOLSeries {
+			lamExt = zArr
+		} else {
+			lamExt = firstSeries(f.Series, "Lambda.External", "DisplProt.LambdaScanner", "Lambda.ADScanner")
+		}
 
 		knkCyl := make([][]float64, 0, 4)
 		for _, name := range []string{

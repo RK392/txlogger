@@ -2,7 +2,10 @@ package matrixbuilder
 
 import (
 	"fmt"
+	"log"
 	"math"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -12,7 +15,9 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/roffe/txlogger/pkg/colors"
+	"github.com/roffe/txlogger/pkg/widgets"
 	"github.com/roffe/txlogger/pkg/widgets/mapviewer"
+	"github.com/roffe/txlogger/pkg/widgets/progressmodal"
 )
 
 // Default axes for Trionic 7 BFuelCal.Map and BFuelCal.StartMap (18 columns x 16 rows)
@@ -125,26 +130,140 @@ func loadE85AFRCalibration(updater FuelUpdater) (afrE00, afrE85 float64) {
 	return afrE00, afrE85
 }
 
-// AutoTargetLambdaForAxes computes a fuel-invariant RON95/flex target lambda
-// grid anchored to the binary's actual airmass (xAxis) and RPM (yAxis) axes.
-// Closed-loop cells (closedLoopMask[idx] == true) target 1.000 lambda; open-loop
-// cells taper smoothly across airmass:
-//   <=600: 1.00, 660: 0.91, 720: 0.89, 780: 0.87, 840: 0.85,
-//   900: 0.83, 1050: 0.80, 1400+: 0.78.
-func AutoTargetLambdaForAxes(xAxis, yAxis []float64, closedLoopMask []bool) []float64 {
-	airBP := []float64{600, 660, 720, 780, 840, 900, 1050, 1400}
-	lamBP := []float64{1.00, 0.91, 0.89, 0.87, 0.85, 0.83, 0.80, 0.78}
+// 2D RPM x Load anchor grid for Target: Auto open-loop lambda (B235 EGT protection).
+var (
+	autoTargetRpmBP = []float64{700, 2400, 3920, 5060, 6200}
+	autoTargetAirBP = []float64{660, 720, 780, 840, 900, 1050, 1400}
+	autoTargetGrid  = [][]float64{
+		{0.915, 0.900, 0.885, 0.865, 0.845, 0.815, 0.790}, // 700 RPM
+		{0.910, 0.890, 0.870, 0.850, 0.830, 0.800, 0.780}, // 2400 RPM
+		{0.900, 0.880, 0.860, 0.840, 0.820, 0.790, 0.770}, // 3920 RPM
+		{0.870, 0.850, 0.830, 0.815, 0.800, 0.780, 0.760}, // 5060 RPM
+		{0.840, 0.820, 0.810, 0.800, 0.790, 0.770, 0.750}, // 6200 RPM
+	}
+)
 
+// interpAutoOpenLoopLambda bilinearly interpolates target lambda across RPM
+// (clamped to [700, 6200]) and airmass (clamped to [660, 1400]).
+func interpAutoOpenLoopLambda(rpm, air float64) float64 {
+	if rpm <= autoTargetRpmBP[0] {
+		return Lookup1D(autoTargetAirBP, autoTargetGrid[0], air)
+	}
+	last := len(autoTargetRpmBP) - 1
+	if rpm >= autoTargetRpmBP[last] {
+		return Lookup1D(autoTargetAirBP, autoTargetGrid[last], air)
+	}
+	for i := 0; i < last; i++ {
+		if rpm >= autoTargetRpmBP[i] && rpm <= autoTargetRpmBP[i+1] {
+			lo := Lookup1D(autoTargetAirBP, autoTargetGrid[i], air)
+			hi := Lookup1D(autoTargetAirBP, autoTargetGrid[i+1], air)
+			span := autoTargetRpmBP[i+1] - autoTargetRpmBP[i]
+			if span == 0 {
+				return lo
+			}
+			frac := (rpm - autoTargetRpmBP[i]) / span
+			return lo + frac*(hi-lo)
+		}
+	}
+	return Lookup1D(autoTargetAirBP, autoTargetGrid[last], air)
+}
+
+// AutoTargetLambdaForAxesWithMaxLoad computes a 2D RPM x Load fuel-invariant
+// target lambda grid anchored to the binary's actual airmass (xAxis), RPM
+// (yAxis), and per-RPM closed-loop boundary (maxLoadPerRow, e.g. from
+// LambdaCal.MaxLoadNormTab interpolated onto yAxis).
+// Closed-loop cells (airmass <= maxLoadPerRow[r]) target 1.000 lambda;
+// high-RPM open-loop cells below 660 mg/c linearly taper from 0.960 just past
+// maxLoadPerRow[r] down to the row's 660 mg/c target; open-loop cells at
+// 660..1400 mg/c bilinearly interpolate the 2D RPM x Load anchor grid.
+func AutoTargetLambdaForAxesWithMaxLoad(xAxis, yAxis, maxLoadPerRow []float64) []float64 {
 	cols, rows := len(xAxis), len(yAxis)
 	out := make([]float64, cols*rows)
 	for r := 0; r < rows; r++ {
+		rpm := yAxis[r]
+		var maxLoad float64
+		if r < len(maxLoadPerRow) {
+			maxLoad = maxLoadPerRow[r]
+		} else {
+			maxLoad = Lookup1D(DefaultClosedLoopRpm, DefaultClosedLoopMaxLoad, rpm)
+		}
+		target660 := interpAutoOpenLoopLambda(rpm, 660.0)
+		for c := 0; c < cols; c++ {
+			idx := r*cols + c
+			air := xAxis[c]
+			if air <= maxLoad {
+				out[idx] = 1.000
+				continue
+			}
+			var lam float64
+			if air < 660.0 {
+				denom := math.Max(660.0-maxLoad, 1.0)
+				frac := (air - maxLoad) / denom
+				if frac < 0 {
+					frac = 0
+				} else if frac > 1 {
+					frac = 1
+				}
+				lam = 0.960 - frac*(0.960-target660)
+			} else {
+				lam = interpAutoOpenLoopLambda(rpm, air)
+			}
+			out[idx] = math.Round(lam*1000) / 1000
+		}
+	}
+	return out
+}
+
+// AutoTargetLambdaForAxes computes a 2D RPM x Load fuel-invariant target lambda
+// grid anchored to the binary's actual airmass (xAxis) and RPM (yAxis) axes.
+// Closed-loop cells (closedLoopMask[idx] == true) target 1.000 lambda; open-loop
+// cells taper richer with both airmass and RPM. When exact per-row max-load
+// breakpoints from LambdaCal.MaxLoadNormTab are available, prefer
+// AutoTargetLambdaForAxesWithMaxLoad.
+func AutoTargetLambdaForAxes(xAxis, yAxis []float64, closedLoopMask []bool) []float64 {
+	cols, rows := len(xAxis), len(yAxis)
+	out := make([]float64, cols*rows)
+	for r := 0; r < rows; r++ {
+		rpm := yAxis[r]
+		maxLoad := Lookup1D(DefaultClosedLoopRpm, DefaultClosedLoopMaxLoad, rpm)
+		target660 := interpAutoOpenLoopLambda(rpm, 660.0)
+		rowMaxCL := 0.0
+		hasCustomLowerOL := false
+		for c := 0; c < cols; c++ {
+			idx := r*cols + c
+			if idx < len(closedLoopMask) {
+				if closedLoopMask[idx] {
+					if xAxis[c] > rowMaxCL {
+						rowMaxCL = xAxis[c]
+					}
+				} else if xAxis[c] <= maxLoad {
+					hasCustomLowerOL = true
+				}
+			}
+		}
+		if hasCustomLowerOL {
+			maxLoad = rowMaxCL
+		}
 		for c := 0; c < cols; c++ {
 			idx := r*cols + c
 			if idx < len(closedLoopMask) && closedLoopMask[idx] {
 				out[idx] = 1.000
 				continue
 			}
-			lam := Lookup1D(airBP, lamBP, xAxis[c])
+			air := xAxis[c]
+			var lam float64
+			if air < 660.0 {
+				denom := math.Max(660.0-maxLoad, 1.0)
+				frac := (air - maxLoad) / denom
+				if frac < 0 {
+					frac = 0
+				} else if frac > 1 {
+					frac = 1
+				}
+				lam = 0.960 - frac*(0.960-target660)
+			} else {
+				lam = interpAutoOpenLoopLambda(rpm, air)
+			}
 			out[idx] = math.Round(lam*1000) / 1000
 		}
 	}
@@ -235,10 +354,15 @@ func GetClosedLoopMask(xData, yData, limitRpm, limitMaxLoad []float64) []bool {
 
 // FuelAdjustmentConfig holds all inputs needed to calculate the updated fuel map.
 type FuelAdjustmentConfig struct {
-	ZSeries               string    // "Lambda.LambdaInt" or "Lambda.External"
+	ZSeries               string    // "Lambda.LambdaInt" or wideband series (e.g. "Lambda.External")
 	TargetSymbol          string    // "BFuelCal.Map" or "BFuelCal.StartMap" (optional, defaults by EthanolPct)
 	LearnedZ              []float64 // MatrixBuilder learned values (same length as CurrentFuel)
 	Counts                []int     // MatrixBuilder sample counts per cell
+	UpdateBoth            bool      // When true, update CL cells from LearnedCL/CountsCL and OL cells from LearnedOL/CountsOL simultaneously
+	LearnedCL             []float64 // Closed-loop learned Lambda.LambdaInt (%) per cell when UpdateBoth is true
+	CountsCL              []int     // Closed-loop valid sample counts per cell when UpdateBoth is true
+	LearnedOL             []float64 // Open-loop learned wideband lambda per cell when UpdateBoth is true
+	CountsOL              []int     // Open-loop valid sample counts per cell when UpdateBoth is true
 	MinSamples            int       // Minimum valid samples fallback when MinSamplesCL/OL <= 0
 	MinSamplesCL          int       // Minimum valid samples required per closed-loop cell
 	MinSamplesOL          int       // Minimum valid samples required per open-loop cell
@@ -258,6 +382,8 @@ type FuelAdjustmentResult struct {
 	NewFuel      []float64
 	Difference   []float64
 	UpdatedCells int
+	UpdatedCL    int
+	UpdatedOL    int
 	SkippedCells int
 	MinDelta     float64
 	MaxDelta     float64
@@ -270,15 +396,24 @@ func IsClosedLoopSeries(s string) bool {
 	return strings.Contains(lower, "lambdaint")
 }
 
-// IsOpenLoopSeries returns true if series is an external wideband sensor (Lambda.External).
+// IsOpenLoopSeries returns true if series is an external wideband sensor (e.g. Lambda.External, DisplProt.LambdaScanner).
 func IsOpenLoopSeries(s string) bool {
 	lower := strings.ToLower(s)
-	return strings.Contains(lower, "external") || strings.Contains(lower, "wbl")
+	if strings.Contains(lower, "lambdaint") {
+		return false
+	}
+	return strings.Contains(lower, "external") ||
+		strings.Contains(lower, "wbl") ||
+		strings.Contains(lower, "lambdascanner") ||
+		strings.Contains(lower, "adscanner") ||
+		strings.Contains(lower, "wideband")
 }
 
 // CalculateFuelAdjustment calculates the new fuel map:
-// - If Lambda.LambdaInt is evaluated: ONLY closed loop cells are updated.
-// - If Lambda.External is evaluated: ONLY open loop cells are updated.
+// - If UpdateBoth is true: closed-loop cells update from LearnedCL (Lambda.LambdaInt)
+//   and open-loop cells update from LearnedOL (wideband lambda) simultaneously.
+// - Otherwise, if Lambda.LambdaInt is evaluated: ONLY closed loop cells are updated.
+// - Otherwise, if a wideband series is evaluated: ONLY open loop cells are updated.
 // - Takes into account the Biopower flexfuel blend ((1-w)*Map + w*StartMap) to de-blend corrections.
 func CalculateFuelAdjustment(cfg FuelAdjustmentConfig) FuelAdjustmentResult {
 	n := len(cfg.CurrentFuel)
@@ -320,20 +455,52 @@ func CalculateFuelAdjustment(cfg FuelAdjustmentConfig) FuelAdjustmentResult {
 			reqSamples = minSamplesCL
 		}
 
-		// Only cells meeting the minimum valid sample threshold can be updated
-		if i >= len(cfg.Counts) || cfg.Counts[i] < reqSamples {
-			res.SkippedCells++
-			continue
+		var useCL, useOL bool
+		var learned float64
+		var cnt int
+
+		if cfg.UpdateBoth {
+			if isClosed {
+				useCL = true
+				if i < len(cfg.CountsCL) {
+					cnt = cfg.CountsCL[i]
+				}
+				if i < len(cfg.LearnedCL) {
+					learned = cfg.LearnedCL[i]
+				}
+			} else {
+				useOL = true
+				if i < len(cfg.CountsOL) {
+					cnt = cfg.CountsOL[i]
+				}
+				if i < len(cfg.LearnedOL) {
+					learned = cfg.LearnedOL[i]
+				}
+			}
+		} else {
+			// Core rule:
+			// Lambda.LambdaInt -> update ONLY closed loop cells
+			// Lambda.External -> update ONLY open loop cells
+			if isLambdaInt && !isClosed {
+				res.SkippedCells++
+				continue
+			}
+			if isExternal && isClosed {
+				res.SkippedCells++
+				continue
+			}
+			useCL = isLambdaInt
+			useOL = isExternal
+			if i < len(cfg.Counts) {
+				cnt = cfg.Counts[i]
+			}
+			if i < len(cfg.LearnedZ) {
+				learned = cfg.LearnedZ[i]
+			}
 		}
 
-		// Core rule:
-		// Lambda.LambdaInt -> update ONLY closed loop cells
-		// Lambda.External -> update ONLY open loop cells
-		if isLambdaInt && !isClosed {
-			res.SkippedCells++
-			continue
-		}
-		if isExternal && isClosed {
+		// Only cells meeting the minimum valid sample threshold can be updated
+		if cnt < reqSamples {
 			res.SkippedCells++
 			continue
 		}
@@ -359,14 +526,13 @@ func CalculateFuelAdjustment(cfg FuelAdjustmentConfig) FuelAdjustmentResult {
 		}
 
 		curFuel := cfg.CurrentFuel[i]
-		learned := cfg.LearnedZ[i]
 		var correctionRatio float64
 
-		if isLambdaInt {
+		if useCL {
 			// LambdaInt is short-term trim in % (e.g. +3.5 means +3.5%)
 			trim := learned
 			correctionRatio = 1.0 + (trim / 100.0)
-		} else if isExternal {
+		} else if useOL {
 			// External is actual measured lambda (e.g. 0.85)
 			if learned <= 0 {
 				res.SkippedCells++
@@ -438,6 +604,11 @@ func CalculateFuelAdjustment(cfg FuelAdjustmentConfig) FuelAdjustmentResult {
 		res.NewFuel[i] = newFuel
 		res.Difference[i] = math.Round(delta*100) / 100
 		res.UpdatedCells++
+		if isClosed {
+			res.UpdatedCL++
+		} else {
+			res.UpdatedOL++
+		}
 		totalDelta += math.Abs(delta)
 
 		if first {
@@ -504,11 +675,24 @@ type FuelUpdater interface {
 	Log(msg string)
 }
 
-// FuelAdjusterWidget is the interactive UI component to tune BFuelCal maps using MatrixBuilder results.
+const (
+	sourceModeBoth = "Both (CL + OL)"
+	sourceModeCL   = "Closed-Loop (Lambda.LambdaInt)"
+	sourceModeOL   = "Open-Loop (Wideband)"
+
+	defaultWidebandSeries = "Lambda.External"
+)
+
+// FuelAdjusterWidget is the interactive UI component to tune BFuelCal maps
+// directly from one or more log files (or optionally seeded from MatrixBuilder).
 type FuelAdjusterWidget struct {
 	widget.BaseWidget
-	mb      *MatrixBuilder
-	updater FuelUpdater
+	mb       *MatrixBuilder // optional; may be nil when opened standalone
+	updater  FuelUpdater
+	logFiles []LogFileData
+
+	sourceMode     string // sourceModeBoth, sourceModeCL, or sourceModeOL
+	widebandSeries string // open-loop wideband column (default "Lambda.External")
 
 	ethanolPct     float64
 	autoEthanolPct float64
@@ -520,18 +704,24 @@ type FuelAdjusterWidget struct {
 	targetMode     string // "Target AFR", "Target Lambda", "Match Bin Target (1 / BFuelCal.Map)"
 	targetMapMode  string // "Auto", "BFuelCal.Map", "BFuelCal.StartMap"
 
-	xAxis        []float64 // active BFuelCal.AirXSP from loaded binary (or DefaultAirXSP)
-	yAxis        []float64 // active BFuelCal.RpmYSP from loaded binary (or DefaultRpmYSP)
-	targetAFR    []float64 // base target AFR values (petrol 14.70 base, kept synced with targetLambda)
-	targetLambda []float64 // normalized target lambda values (fuel-invariant)
-	displayedZ   []float64 // values currently shown in targetViewer (AFR or Lambda)
-	newFuel      []float64
-	difference   []float64
-	result       FuelAdjustmentResult
-	settings     TuningSettings
-	preprocessed PreprocessedFuelGrid
+	xAxis          []float64 // active BFuelCal.AirXSP from loaded binary (or DefaultAirXSP)
+	yAxis          []float64 // active BFuelCal.RpmYSP from loaded binary (or DefaultRpmYSP)
+	lastMask       []bool    // closed-loop mask from most recent recalculate()
+	targetAFR      []float64 // base target AFR values (petrol 14.70 base, kept synced with targetLambda)
+	targetLambda   []float64 // normalized target lambda values (fuel-invariant)
+	displayedZ     []float64 // values currently shown in targetViewer (AFR or Lambda)
+	newFuel        []float64
+	difference     []float64
+	result         FuelAdjustmentResult
+	settings       TuningSettings
+	preprocessed   PreprocessedFuelGrid
+	preprocessedCL PreprocessedFuelGrid
+	preprocessedOL PreprocessedFuelGrid
 
 	// UI controls
+	logsSummaryLabel   *widget.Label
+	sourceSelect       *widget.Select
+	widebandSelect     *widget.Select
 	modeSelect         *widget.Select
 	targetMapSelect    *widget.Select
 	targetMapLbl       *widget.Label
@@ -556,26 +746,45 @@ type FuelAdjusterWidget struct {
 	content fyne.CanvasObject
 }
 
-// NewFuelAdjusterWidget creates a new fuel adjuster interface.
+// NewFuelAdjusterWidget creates a new fuel adjuster interface. mb is optional;
+// when non-nil its loaded logs and tuning settings seed the adjuster, and when
+// nil the user can load one or more logs directly inside the window.
 func NewFuelAdjusterWidget(mb *MatrixBuilder, updater FuelUpdater) *FuelAdjusterWidget {
 	settings := LoadTuningSettings()
+	var seededLogs []LogFileData
+	srcMode := sourceModeBoth
+	wbSeries := defaultWidebandSeries
 	if mb != nil {
 		settings = mb.TuningSettings()
+		if lf := mb.LogFiles(); len(lf) > 0 {
+			seededLogs = append(seededLogs, lf...)
+		}
+		if IsOpenLoopSeries(mb.zSeries) {
+			wbSeries = mb.zSeries
+		}
+		if len(seededLogs) == 0 && mb.zSeries != "" {
+			if IsClosedLoopSeries(mb.zSeries) {
+				srcMode = sourceModeCL
+			} else if IsOpenLoopSeries(mb.zSeries) {
+				srcMode = sourceModeOL
+			}
+		}
 	}
 	afrE00, afrE85 := loadE85AFRCalibration(updater)
 	ethPct := 0.0
 	autoEth := 0.0
 	hasAuto := false
-	if mb != nil {
-		if pct, ok := ExtractEthanolPctFromLogs(mb.LogFiles()); ok {
-			ethPct = pct
-			autoEth = pct
-			hasAuto = true
-		}
+	if pct, ok := ExtractEthanolPctFromLogs(seededLogs); ok {
+		ethPct = pct
+		autoEth = pct
+		hasAuto = true
 	}
 	fa := &FuelAdjusterWidget{
 		mb:             mb,
 		updater:        updater,
+		logFiles:       seededLogs,
+		sourceMode:     srcMode,
+		widebandSeries: wbSeries,
 		ethanolPct:     ethPct,
 		autoEthanolPct: autoEth,
 		hasAutoEthanol: hasAuto,
@@ -590,8 +799,7 @@ func NewFuelAdjusterWidget(mb *MatrixBuilder, updater FuelUpdater) *FuelAdjuster
 	xData, yData, _ := fa.getBaseFuelMap(fuelSym)
 	fa.xAxis = xData
 	fa.yAxis = yData
-	initMask := fa.getClosedLoopMask(regionSym, xData, yData)
-	fa.resetAutoTarget(xData, yData, initMask)
+	fa.resetAutoTarget(xData, yData, regionSym)
 
 	fa.ExtendBaseWidget(fa)
 	fa.buildUI()
@@ -599,8 +807,169 @@ func NewFuelAdjusterWidget(mb *MatrixBuilder, updater FuelUpdater) *FuelAdjuster
 	return fa
 }
 
-func (fa *FuelAdjusterWidget) resetAutoTarget(xData, yData []float64, mask []bool) {
-	fa.targetLambda = AutoTargetLambdaForAxes(xData, yData, mask)
+// AddLogFiles appends parsed logs to the adjuster, refreshes auto-detected
+// ethanol and wideband column options, and recalculates all tabs.
+func (fa *FuelAdjusterWidget) AddLogFiles(files ...LogFileData) {
+	if len(files) == 0 {
+		return
+	}
+	fa.logFiles = append(fa.logFiles, files...)
+	fa.onLogsChanged()
+}
+
+// ClearLogs removes all loaded logs from the adjuster and recalculates.
+func (fa *FuelAdjusterWidget) ClearLogs() {
+	fa.logFiles = nil
+	fa.onLogsChanged()
+}
+
+func (fa *FuelAdjusterWidget) onLogsChanged() {
+	fa.refreshLogsSummary()
+	fa.refreshWidebandOptions()
+	if pct, ok := ExtractEthanolPctFromLogs(fa.logFiles); ok {
+		fa.autoEthanolPct = pct
+		fa.hasAutoEthanol = true
+		if !fa.ethanolManual {
+			fa.ethanolPct = pct
+			if fa.ethSlider != nil {
+				fa.ethSlider.SetValue(pct)
+			}
+			if fa.ethLabel != nil {
+				fa.ethLabel.SetText(fa.formatEthanolLabel())
+			}
+			fa.updateTargetViewerDisplay()
+		}
+	} else {
+		fa.hasAutoEthanol = false
+		if fa.ethLabel != nil {
+			fa.ethLabel.SetText(fa.formatEthanolLabel())
+		}
+	}
+	fa.recalculate()
+}
+
+func (fa *FuelAdjusterWidget) widebandOptions() []string {
+	opts := []string{defaultWidebandSeries, "DisplProt.LambdaScanner", "Lambda.ADScanner"}
+	seen := map[string]bool{
+		defaultWidebandSeries:     true,
+		"DisplProt.LambdaScanner": true,
+		"Lambda.ADScanner":        true,
+	}
+	var extras []string
+	for _, f := range fa.logFiles {
+		for k := range f.Series {
+			if seen[k] || !IsOpenLoopSeries(k) {
+				continue
+			}
+			seen[k] = true
+			extras = append(extras, k)
+		}
+	}
+	sort.Strings(extras)
+	opts = append(opts, extras...)
+	if fa.widebandSeries != "" && !seen[fa.widebandSeries] {
+		opts = append(opts, fa.widebandSeries)
+	}
+	return opts
+}
+
+func (fa *FuelAdjusterWidget) refreshWidebandOptions() {
+	if fa.widebandSelect == nil {
+		return
+	}
+	opts := fa.widebandOptions()
+	fa.widebandSelect.SetOptions(opts)
+	if !slices.Contains(opts, fa.widebandSeries) {
+		fa.widebandSeries = defaultWidebandSeries
+	}
+	fa.widebandSelect.Selected = fa.widebandSeries
+	fa.widebandSelect.Refresh()
+}
+
+func (fa *FuelAdjusterWidget) refreshLogsSummary() {
+	if fa.logsSummaryLabel == nil {
+		return
+	}
+	if len(fa.logFiles) == 0 {
+		if fa.mb != nil && len(fa.mb.zData) > 0 {
+			fa.logsSummaryLabel.SetText("No chronological logs loaded (using MatrixBuilder grid) — click \"Add Log(s)...\" to load files directly")
+		} else {
+			fa.logsSummaryLabel.SetText("No logs loaded — click \"Add Log(s)...\" to load one or more .csv/.t7l/.bpl logs")
+		}
+		return
+	}
+	totalRows := 0
+	names := make([]string, 0, len(fa.logFiles))
+	for _, f := range fa.logFiles {
+		totalRows += f.N
+		if f.Name != "" {
+			names = append(names, f.Name)
+		}
+	}
+	if len(names) > 0 {
+		fa.logsSummaryLabel.SetText(fmt.Sprintf("%d log(s) loaded (%d rows): %s", len(fa.logFiles), totalRows, strings.Join(names, ", ")))
+	} else {
+		fa.logsSummaryLabel.SetText(fmt.Sprintf("%d log(s) loaded (%d rows)", len(fa.logFiles), totalRows))
+	}
+}
+
+func (fa *FuelAdjusterWidget) openLogDialog() {
+	widgets.SelectFiles(func(readers []fyne.URIReadCloser) {
+		var c fyne.Canvas
+		if app := fyne.CurrentApp(); app != nil && app.Driver() != nil {
+			c = app.Driver().CanvasForObject(fa)
+			if c == nil {
+				if wins := app.Driver().AllWindows(); len(wins) > 0 {
+					c = wins[0].Canvas()
+				}
+			}
+		}
+		var pm *progressmodal.ProgressModal
+		if c != nil {
+			pm = progressmodal.New(c, fmt.Sprintf("Parsing %d log file(s)...", len(readers)))
+			pm.Show()
+		}
+
+		go func() {
+			var parsed []LogFileData
+			var failed int
+			for _, r := range readers {
+				name := r.URI().Name()
+				times, local, n, err := parseLog(name, r)
+				r.Close()
+				if err != nil {
+					log.Println("fueladjuster:", err)
+					failed++
+					continue
+				}
+				parsed = append(parsed, LogFileData{
+					Name:   name,
+					Times:  times,
+					Series: local,
+					N:      n,
+				})
+			}
+
+			fyne.Do(func() {
+				if pm != nil {
+					pm.Hide()
+				}
+				if len(parsed) > 0 {
+					fa.AddLogFiles(parsed...)
+				}
+				if failed > 0 {
+					fa.statusLabel.SetText(fmt.Sprintf("Loaded %d log(s), %d failed", len(parsed), failed))
+				} else if len(parsed) > 0 {
+					fa.statusLabel.SetText(fmt.Sprintf("Loaded %d log(s) (%d total loaded)", len(parsed), len(fa.logFiles)))
+				}
+			})
+		}()
+	}, "Log file", "t5l", "t7l", "t8l", "csv", "bpl")
+}
+
+func (fa *FuelAdjusterWidget) resetAutoTarget(xData, yData []float64, regionSym string) {
+	maxLoadPerRow := fa.getClosedLoopMaxLoadPerRow(regionSym, yData)
+	fa.targetLambda = AutoTargetLambdaForAxesWithMaxLoad(xData, yData, maxLoadPerRow)
 	fa.targetAFR = make([]float64, len(fa.targetLambda))
 	for i, lam := range fa.targetLambda {
 		fa.targetAFR[i] = lam * 14.70
@@ -734,12 +1103,40 @@ func (fa *FuelAdjusterWidget) buildUI() {
 				fa.targetAFR[i] = lam * 14.70
 			}
 		} else {
-			fa.resetAutoTarget(xData, yData, mask)
+			fa.resetAutoTarget(xData, yData, regionSym)
 		}
 		fa.updateTargetViewerDisplay()
 		fa.recalculate()
 		fa.statusLabel.SetText("Reset Target table to defaults")
 	})
+
+	addLogsBtn := widget.NewButtonWithIcon("Add Log(s)...", theme.FolderOpenIcon(), fa.openLogDialog)
+	addLogsBtn.Importance = widget.HighImportance
+	clearLogsBtn := widget.NewButtonWithIcon("Clear", theme.ContentClearIcon(), func() {
+		fa.ClearLogs()
+		fa.statusLabel.SetText("Cleared loaded logs")
+	})
+	fa.logsSummaryLabel = widget.NewLabel("")
+	fa.logsSummaryLabel.Truncation = fyne.TextTruncateEllipsis
+	fa.refreshLogsSummary()
+
+	fa.sourceSelect = widget.NewSelect([]string{sourceModeBoth, sourceModeCL, sourceModeOL}, func(s string) {
+		if s == "" {
+			return
+		}
+		fa.sourceMode = s
+		fa.recalculate()
+	})
+	fa.sourceSelect.Selected = fa.sourceMode
+
+	fa.widebandSelect = widget.NewSelect(fa.widebandOptions(), func(s string) {
+		if s == "" {
+			return
+		}
+		fa.widebandSeries = s
+		fa.recalculate()
+	})
+	fa.widebandSelect.Selected = fa.widebandSeries
 
 	settingsBtn := widget.NewButtonWithIcon("Settings", theme.SettingsIcon(), func() {
 		ShowTuningSettingsDialog(nil, fa.settings, func(updated TuningSettings) {
@@ -753,17 +1150,24 @@ func (fa *FuelAdjusterWidget) buildUI() {
 			}
 			fa.statusLabel.SetText("Updated tuning settings and recalculated")
 		}, func() (float64, float64, int, error) {
-			if fa.mb == nil {
-				return 0, 0, 0, fmt.Errorf("no matrix builder available")
+			if len(fa.logFiles) == 0 {
+				return 0, 0, 0, fmt.Errorf("no log files loaded")
 			}
-			return AutoCalibrateWidebandLag(fa.mb.LogFiles(), fa.settings)
+			return AutoCalibrateWidebandLagWithSeries(fa.logFiles, fa.settings, fa.widebandSeries)
 		})
 	})
 
 	topControls := container.NewVBox(
+		container.NewBorder(nil, nil,
+			container.NewHBox(addLogsBtn, clearLogsBtn),
+			nil,
+			fa.logsSummaryLabel,
+		),
 		container.NewHBox(
-			widget.NewLabelWithStyle("Series:", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
-			widget.NewLabel(fa.mb.zSeries),
+			widget.NewLabelWithStyle("Update:", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			fa.sourceSelect,
+			widget.NewLabelWithStyle("Wideband:", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
+			fa.widebandSelect,
 			widget.NewSeparator(),
 			fa.targetMapLbl,
 			layout.NewSpacer(),
@@ -872,6 +1276,8 @@ func (fa *FuelAdjusterWidget) buildUI() {
 		func() float64 { return fa.ethanolPct },
 		func() TuningSettings { return fa.settings },
 	)
+	fa.injectorAnalyzer.SetLogProvider(func() []LogFileData { return fa.logFiles })
+	fa.injectorAnalyzer.SetWidebandProvider(func() string { return fa.widebandSeries })
 
 	fa.tabContainer = container.NewAppTabs(
 		container.NewTabItemWithIcon("Target Map (Editable)", theme.DocumentIcon(), fa.targetViewer),
@@ -930,6 +1336,37 @@ func (fa *FuelAdjusterWidget) updateTargetViewerDisplay() {
 		fa.tabContainer.Items[0].Text = label
 		fa.tabContainer.Refresh()
 	}
+}
+
+func (fa *FuelAdjusterWidget) getClosedLoopMaxLoadPerRow(regionSymbol string, yData []float64) []float64 {
+	var limitRpm, limitLoad []float64
+	if acc, ok := fa.updater.(SymbolAccessor); ok && acc != nil {
+		if vals, err := acc.GetSymbolFloat64s(regionSymbol); err == nil && len(vals) > 0 {
+			limitLoad = vals
+			for _, rpmSym := range []string{"LambdaCal.RpmSp", "LambdaCal.n_EngYSP"} {
+				if rpms, err := acc.GetSymbolFloat64s(rpmSym); err == nil && len(rpms) == len(limitLoad) {
+					limitRpm = rpms
+					break
+				}
+			}
+			if len(limitRpm) == 0 && len(yData) == len(limitLoad) {
+				limitRpm = yData
+			}
+		}
+	}
+	if len(limitLoad) == 0 || len(limitRpm) != len(limitLoad) {
+		limitRpm = DefaultClosedLoopRpm
+		if regionSymbol == "LambdaCal.MaxLoadE85Tab" {
+			limitLoad = DefaultClosedLoopMaxLoadE85
+		} else {
+			limitLoad = DefaultClosedLoopMaxLoad
+		}
+	}
+	out := make([]float64, len(yData))
+	for r, rpm := range yData {
+		out[r] = Lookup1D(limitRpm, limitLoad, rpm)
+	}
+	return out
 }
 
 func (fa *FuelAdjusterWidget) getClosedLoopMask(regionSymbol string, xData, yData []float64) []bool {
@@ -993,28 +1430,104 @@ func (fa *FuelAdjusterWidget) onSelectCell(idx int) {
 	if fa.cellInfoLabel == nil {
 		return
 	}
-	p := fa.preprocessed
-	if idx < 0 || idx >= len(p.ValidCounts) {
+	cols := len(fa.xAxis)
+	cellDesc := fmt.Sprintf("Cell #%d", idx)
+	if cols > 0 {
+		c := idx % cols
+		r := idx / cols
+		if c < len(fa.xAxis) && r < len(fa.yAxis) {
+			cellDesc = fmt.Sprintf("Cell [%.0f RPM, %.0f mg/c]", fa.yAxis[r], fa.xAxis[c])
+		}
+	}
+	isCL := idx >= 0 && idx < len(fa.lastMask) && fa.lastMask[idx]
+	wbSeries := fa.widebandSeries
+	if wbSeries == "" {
+		wbSeries = defaultWidebandSeries
+	}
+
+	if isCL && fa.sourceMode != sourceModeOL {
+		p := fa.preprocessedCL
+		if idx < 0 || idx >= len(p.ValidCounts) {
+			return
+		}
+		trimStr := "-"
+		if p.ValidCounts[idx] > 0 && idx < len(p.Values) {
+			trimStr = fmt.Sprintf("%+.2f%%", p.Values[idx])
+		}
+		fa.cellInfoLabel.SetText(fmt.Sprintf(
+			"%s (CL: Lambda.LambdaInt) | Valid n / Total n: %d / %d (n_min CL=%d) | %s Trim: %s",
+			cellDesc, p.ValidCounts[idx], p.TotalCounts[idx], fa.settings.MinValidSamplesCL, fa.settings.AggregationMethod, trimStr,
+		))
 		return
 	}
-	rawStr := "-"
-	if idx < len(p.RawLambda) && p.RawLambda[idx] > 0 {
-		rawStr = fmt.Sprintf("%.3f", p.RawLambda[idx])
+	if !isCL && fa.sourceMode != sourceModeCL {
+		p := fa.preprocessedOL
+		if idx < 0 || idx >= len(p.ValidCounts) {
+			return
+		}
+		rawStr := "-"
+		if idx < len(p.RawLambda) && p.RawLambda[idx] > 0 {
+			rawStr = fmt.Sprintf("%.3f", p.RawLambda[idx])
+		}
+		alStr := "-"
+		if idx < len(p.AlignedLambda) && p.AlignedLambda[idx] > 0 {
+			alStr = fmt.Sprintf("%.3f", p.AlignedLambda[idx])
+		}
+		tgtStr := "-"
+		if idx < len(fa.targetLambda) && fa.targetLambda[idx] > 0 {
+			tgtStr = fmt.Sprintf("%.3f", fa.targetLambda[idx])
+		}
+		fa.cellInfoLabel.SetText(fmt.Sprintf(
+			"%s (OL: %s) | Valid n / Total n: %d / %d (n_min OL=%d) | Lambda Raw: %s vs Lag-Aligned: %s (Target: %s)",
+			cellDesc, wbSeries, p.ValidCounts[idx], p.TotalCounts[idx], fa.settings.MinValidSamplesOL, rawStr, alStr, tgtStr,
+		))
+		return
 	}
-	alStr := "-"
-	if idx < len(p.AlignedLambda) && p.AlignedLambda[idx] > 0 {
-		alStr = fmt.Sprintf("%.3f", p.AlignedLambda[idx])
+	if isCL {
+		fa.cellInfoLabel.SetText(fmt.Sprintf("%s (Closed-Loop — skipped in %s mode)", cellDesc, fa.sourceMode))
+	} else {
+		fa.cellInfoLabel.SetText(fmt.Sprintf("%s (Open-Loop — skipped in %s mode)", cellDesc, fa.sourceMode))
 	}
-	fa.cellInfoLabel.SetText(fmt.Sprintf(
-		"Cell #%d | Valid n / Total n: %d / %d (n_min CL=%d, OL=%d) | Lambda Raw: %s vs Lag-Aligned: %s",
-		idx, p.ValidCounts[idx], p.TotalCounts[idx], fa.settings.MinValidSamplesCL, fa.settings.MinValidSamplesOL, rawStr, alStr,
-	))
+}
+
+func (fa *FuelAdjusterWidget) cellTolerances() (xTol, yTol float64) {
+	xTol = fa.settings.CellXTolerancePct
+	yTol = fa.settings.CellYTolerancePct
+	if xTol < 1 || xTol > 100 {
+		xTol = defaultTolerance
+	}
+	if yTol < 1 || yTol > 100 {
+		yTol = defaultTolerance
+	}
+	if fa.mb != nil && (fa.mb.xTolerance < 100 || fa.mb.yTolerance < 100) {
+		xTol = fa.mb.xTolerance
+		yTol = fa.mb.yTolerance
+	}
+	return xTol, yTol
+}
+
+func logFilesHaveSeries(files []LogFileData, name string) bool {
+	for _, f := range files {
+		if arr := f.Series[name]; len(arr) >= f.N && f.N > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (fa *FuelAdjusterWidget) recalculate() {
-	zSeries := fa.mb.zSeries
-	if zSeries == "" {
-		zSeries = "Lambda.External"
+	wbSeries := fa.widebandSeries
+	if wbSeries == "" {
+		wbSeries = defaultWidebandSeries
+	}
+	mode := fa.sourceMode
+	if mode == "" {
+		mode = sourceModeBoth
+	}
+
+	zSeries := wbSeries
+	if mode == sourceModeCL {
+		zSeries = "Lambda.LambdaInt"
 	}
 
 	fuelSymbol, regionSymbol := fa.targetMapNames()
@@ -1031,73 +1544,153 @@ func (fa *FuelAdjusterWidget) recalculate() {
 	}
 
 	// Update rule badge
-	if IsClosedLoopSeries(zSeries) {
-		fa.ruleBadge.SetText("Mode: CLOSED-LOOP ONLY (updating cells where Airmass <= MaxLoad)")
-	} else if IsOpenLoopSeries(zSeries) {
-		fa.ruleBadge.SetText("Mode: OPEN-LOOP ONLY (updating cells where Airmass > MaxLoad)")
-	} else {
-		fa.ruleBadge.SetText("Mode: Neutral (" + zSeries + ")")
+	switch mode {
+	case sourceModeBoth:
+		fa.ruleBadge.SetText("CL: Lambda.LambdaInt + OL: " + wbSeries)
+	case sourceModeCL:
+		fa.ruleBadge.SetText("Mode: CLOSED-LOOP ONLY (Airmass <= MaxLoad)")
+	default:
+		fa.ruleBadge.SetText("Mode: OPEN-LOOP ONLY (" + wbSeries + ", Airmass > MaxLoad)")
 	}
 
 	xData, yData, baseZ := fa.getBaseFuelMap(fuelSymbol)
 	_, _, otherZ := fa.getBaseFuelMap(otherSymbol)
 	mask := fa.getClosedLoopMask(regionSymbol, xData, yData)
+	fa.lastMask = mask
 
-	learnedZ := fa.mb.zData
-	counts := fa.mb.counts
+	var learnedZ []float64
+	var counts []int
+	var learnedCL, learnedOL []float64
+	var countsCL, countsOL []int
+	updateBoth := false
 	minSamplesCL := 1
 	minSamplesOL := 1
 
-	if files := fa.mb.LogFiles(); len(files) > 0 {
+	if len(fa.logFiles) > 0 {
 		inj := fa.loadInjectorModel(xData, yData, baseZ)
-		prep := PreprocessAndBinFuelData(
-			files,
-			zSeries,
-			xData,
-			yData,
-			mask,
-			fa.mb.xTolerance,
-			fa.mb.yTolerance,
-			fa.settings,
-			inj,
-		)
-		fa.preprocessed = prep
-		learnedZ = prep.Values
-		counts = prep.ValidCounts
+		xTol, yTol := fa.cellTolerances()
 		minSamplesCL = fa.settings.MinValidSamplesCL
 		minSamplesOL = fa.settings.MinValidSamplesOL
 
-		rej := prep.Rejections
-		var rawSum, alSum float64
-		var rawCnt, alCnt int
-		for i := range prep.RawLambda {
-			if prep.RawLambda[i] > 0 {
-				rawSum += prep.RawLambda[i]
-				rawCnt++
+		var missingNotes []string
+		switch mode {
+		case sourceModeBoth:
+			updateBoth = true
+			hasCL := logFilesHaveSeries(fa.logFiles, "Lambda.LambdaInt")
+			hasOL := logFilesHaveSeries(fa.logFiles, wbSeries)
+
+			prepCL := PreprocessAndBinFuelData(fa.logFiles, "Lambda.LambdaInt", xData, yData, mask, xTol, yTol, fa.settings, inj)
+			prepOL := PreprocessAndBinFuelData(fa.logFiles, wbSeries, xData, yData, mask, xTol, yTol, fa.settings, inj)
+			fa.preprocessedCL = prepCL
+			fa.preprocessedOL = prepOL
+			fa.preprocessed = prepOL
+			learnedCL = prepCL.Values
+			countsCL = prepCL.ValidCounts
+			learnedOL = prepOL.Values
+			countsOL = prepOL.ValidCounts
+
+			var rawSum, alSum float64
+			var rawCnt, alCnt int
+			for i := range prepOL.RawLambda {
+				if prepOL.RawLambda[i] > 0 {
+					rawSum += prepOL.RawLambda[i]
+					rawCnt++
+				}
+				if prepOL.AlignedLambda[i] > 0 {
+					alSum += prepOL.AlignedLambda[i]
+					alCnt++
+				}
 			}
-			if prep.AlignedLambda[i] > 0 {
-				alSum += prep.AlignedLambda[i]
-				alCnt++
+			lamNote := "Raw vs Aligned: n/a"
+			if rawCnt > 0 && alCnt > 0 {
+				lamNote = fmt.Sprintf("Avg OL Lambda Raw: %.3f vs Aligned: %.3f", rawSum/float64(rawCnt), alSum/float64(alCnt))
 			}
+			rejOL := prepOL.Rejections
+			fa.rejectSummaryLabel.SetText(fmt.Sprintf(
+				"CL Valid: %d/%d | OL (%s) Valid: %d/%d (Trans: %d, FCut: %d, Knock: %d, Temp: %d, BasePW: %d) | %s (%s)",
+				prepCL.Rejections.ValidRows, prepCL.Rejections.TotalRows,
+				wbSeries, rejOL.ValidRows, rejOL.TotalRows,
+				rejOL.TransRejected, rejOL.FCutRejected, rejOL.KnockRejected, rejOL.TempRejected, rejOL.BasePWRejected,
+				lamNote, fa.settings.AggregationMethod,
+			))
+			if !hasCL {
+				missingNotes = append(missingNotes, "Lambda.LambdaInt")
+			}
+			if !hasOL {
+				missingNotes = append(missingNotes, wbSeries)
+			}
+			for _, m := range prepOL.MissingColumns {
+				missingNotes = append(missingNotes, m)
+			}
+		case sourceModeCL:
+			prepCL := PreprocessAndBinFuelData(fa.logFiles, "Lambda.LambdaInt", xData, yData, mask, xTol, yTol, fa.settings, inj)
+			fa.preprocessedCL = prepCL
+			fa.preprocessedOL = PreprocessedFuelGrid{}
+			fa.preprocessed = prepCL
+			learnedZ = prepCL.Values
+			counts = prepCL.ValidCounts
+			rej := prepCL.Rejections
+			fa.rejectSummaryLabel.SetText(fmt.Sprintf(
+				"CL (Lambda.LambdaInt) Valid n / Total n: %d / %d | Rejected -> Trans: %d, FCut: %d, Temp: %d (%s)",
+				rej.ValidRows, rej.TotalRows, rej.TransRejected, rej.FCutRejected, rej.TempRejected, fa.settings.AggregationMethod,
+			))
+			if !logFilesHaveSeries(fa.logFiles, "Lambda.LambdaInt") {
+				missingNotes = append(missingNotes, "Lambda.LambdaInt")
+			}
+		default:
+			prepOL := PreprocessAndBinFuelData(fa.logFiles, wbSeries, xData, yData, mask, xTol, yTol, fa.settings, inj)
+			fa.preprocessedCL = PreprocessedFuelGrid{}
+			fa.preprocessedOL = prepOL
+			fa.preprocessed = prepOL
+			learnedZ = prepOL.Values
+			counts = prepOL.ValidCounts
+
+			rej := prepOL.Rejections
+			var rawSum, alSum float64
+			var rawCnt, alCnt int
+			for i := range prepOL.RawLambda {
+				if prepOL.RawLambda[i] > 0 {
+					rawSum += prepOL.RawLambda[i]
+					rawCnt++
+				}
+				if prepOL.AlignedLambda[i] > 0 {
+					alSum += prepOL.AlignedLambda[i]
+					alCnt++
+				}
+			}
+			lamNote := "Raw vs Aligned: n/a"
+			if rawCnt > 0 && alCnt > 0 {
+				lamNote = fmt.Sprintf("Avg Cell Lambda Raw: %.3f vs Aligned: %.3f", rawSum/float64(rawCnt), alSum/float64(alCnt))
+			}
+			fa.rejectSummaryLabel.SetText(fmt.Sprintf(
+				"OL (%s) Valid n / Total n: %d / %d | Rejected -> Trans: %d, FCut: %d, Knock: %d, Temp: %d, BasePW: %d | %s (%s)",
+				wbSeries, rej.ValidRows, rej.TotalRows, rej.TransRejected, rej.FCutRejected, rej.KnockRejected, rej.TempRejected, rej.BasePWRejected,
+				lamNote, fa.settings.AggregationMethod,
+			))
+			if !logFilesHaveSeries(fa.logFiles, wbSeries) {
+				missingNotes = append(missingNotes, wbSeries)
+			}
+			missingNotes = append(missingNotes, prepOL.MissingColumns...)
 		}
-		lamNote := "Raw vs Aligned: n/a"
-		if rawCnt > 0 && alCnt > 0 {
-			lamNote = fmt.Sprintf("Avg Cell Lambda Raw: %.3f vs Aligned: %.3f", rawSum/float64(rawCnt), alSum/float64(alCnt))
+		if len(missingNotes) > 0 {
+			fa.statusLabel.SetText("Absent columns (skipped): " + strings.Join(missingNotes, ", "))
 		}
-		fa.rejectSummaryLabel.SetText(fmt.Sprintf(
-			"Valid n / Total n: %d / %d | Rejected -> Trans: %d, FCut: %d, Knock: %d, Temp: %d, BasePW: %d | %s (%s)",
-			rej.ValidRows, rej.TotalRows, rej.TransRejected, rej.FCutRejected, rej.KnockRejected, rej.TempRejected, rej.BasePWRejected,
-			lamNote, fa.settings.AggregationMethod,
-		))
-		if len(prep.MissingColumns) > 0 {
-			fa.statusLabel.SetText("Optional columns absent (skipped): " + strings.Join(prep.MissingColumns, ", "))
+	} else if fa.mb != nil && len(fa.mb.zData) == len(baseZ) {
+		learnedZ = fa.mb.zData
+		counts = fa.mb.counts
+		if fa.mb.zSeries != "" {
+			zSeries = fa.mb.zSeries
 		}
-	} else {
 		fa.rejectSummaryLabel.SetText("No chronological log files loaded (using raw MatrixBuilder grid)")
+	} else {
+		fa.preprocessed = PreprocessedFuelGrid{}
+		fa.preprocessedCL = PreprocessedFuelGrid{}
+		fa.preprocessedOL = PreprocessedFuelGrid{}
+		fa.rejectSummaryLabel.SetText("Load one or more log files using \"Add Log(s)...\" to compute fuel adjustments")
 	}
 
 	// If matrix dimensions differ, create zero counts
-	if len(learnedZ) != len(baseZ) {
+	if !updateBoth && len(learnedZ) != len(baseZ) {
 		learnedZ = make([]float64, len(baseZ))
 		counts = make([]int, len(baseZ))
 	}
@@ -1107,7 +1700,7 @@ func (fa *FuelAdjusterWidget) recalculate() {
 		if fa.targetMode == "Match Bin Target (1 / BFuelCal.Map)" {
 			fa.targetLambda = BinTargetLambda(baseZ, mask)
 		} else {
-			fa.resetAutoTarget(xData, yData, mask)
+			fa.resetAutoTarget(xData, yData, regionSymbol)
 		}
 	}
 
@@ -1116,6 +1709,11 @@ func (fa *FuelAdjusterWidget) recalculate() {
 		TargetSymbol:          fuelSymbol,
 		LearnedZ:              learnedZ,
 		Counts:                counts,
+		UpdateBoth:            updateBoth,
+		LearnedCL:             learnedCL,
+		CountsCL:              countsCL,
+		LearnedOL:             learnedOL,
+		CountsOL:              countsOL,
 		MinSamplesCL:          minSamplesCL,
 		MinSamplesOL:          minSamplesOL,
 		CurrentFuel:           baseZ,
@@ -1157,8 +1755,13 @@ func (fa *FuelAdjusterWidget) recalculate() {
 		fa.tabContainer.Refresh()
 	}
 
-	fa.statsLabel.SetText(fmt.Sprintf("%s | Updated: %d | Skipped: %d | Avg Δ: %+.2f",
-		fuelSymbol, res.UpdatedCells, res.SkippedCells, res.AvgDelta))
+	if updateBoth {
+		fa.statsLabel.SetText(fmt.Sprintf("%s | Updated: %d (CL: %d, OL: %d) | Skipped: %d | Avg Δ: %+.2f",
+			fuelSymbol, res.UpdatedCells, res.UpdatedCL, res.UpdatedOL, res.SkippedCells, res.AvgDelta))
+	} else {
+		fa.statsLabel.SetText(fmt.Sprintf("%s | Updated: %d | Skipped: %d | Avg Δ: %+.2f",
+			fuelSymbol, res.UpdatedCells, res.SkippedCells, res.AvgDelta))
+	}
 }
 
 func (fa *FuelAdjusterWidget) applyToFuelMap() {

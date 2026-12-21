@@ -48,12 +48,13 @@ type VoltageBinStat struct {
 
 // InjectorAnalysisConfig configures the injector regression and voltage-slope check.
 type InjectorAnalysisConfig struct {
-	Files      []LogFileData
-	Model      InjectorModel
-	Settings   TuningSettings
-	VRef       float64 // default 13.6 V
-	NumBins    int     // default 9 (8-10 bins across 115-580 mg/c)
-	MinPerBin  int     // default 15
+	Files          []LogFileData
+	Model          InjectorModel
+	Settings       TuningSettings
+	WidebandSeries string  // optional preferred wideband column (defaults to Lambda.External)
+	VRef           float64 // default 13.6 V
+	NumBins        int     // default 9 (8-10 bins across 115-580 mg/c)
+	MinPerBin      int     // default 15
 }
 
 // InjectorAnalysisResult holds Step A and Step B outputs.
@@ -136,7 +137,13 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 		rpm := firstSeries(f.Series, "ActualIn.n_Engine", "In.n_Engine")
 		tInj := firstSeries(f.Series, "BFuelProt.t_InjActual")
 		uBatt := firstSeries(f.Series, "ActualIn.U_Batt", "In.U_Battery")
-		lamExt := firstSeries(f.Series, "Lambda.External", "Lambda.ADScanner")
+		var lamExt []float64
+		if cfg.WidebandSeries != "" {
+			lamExt = f.Series[cfg.WidebandSeries]
+		}
+		if len(lamExt) < f.N {
+			lamExt = firstSeries(f.Series, "Lambda.External", "DisplProt.LambdaScanner", "Lambda.ADScanner")
+		}
 		lamInt := firstSeries(f.Series, "Lambda.LambdaInt")
 		tEng := firstSeries(f.Series, "ActualIn.T_Engine")
 		tAir := firstSeries(f.Series, "ActualIn.T_AirInlet")
@@ -389,10 +396,12 @@ func ParseTxloggerMapString(s string) ([]float64, error) {
 type InjectorAnalyzerWidget struct {
 	widget.BaseWidget
 
-	mb         *MatrixBuilder
-	updater    FuelUpdater
-	getEthanol func() float64
-	getSetting func() TuningSettings
+	mb          *MatrixBuilder
+	updater     FuelUpdater
+	getLogs     func() []LogFileData
+	getWideband func() string
+	getEthanol  func() float64
+	getSetting  func() TuningSettings
 
 	icEntry       *widget.Entry
 	vRefEntry     *widget.Entry
@@ -426,6 +435,16 @@ func NewInjectorAnalyzerWidget(
 	w.LoadFromBin()
 	w.Recalculate()
 	return w
+}
+
+// SetLogProvider configures a log source function used instead of MatrixBuilder.
+func (w *InjectorAnalyzerWidget) SetLogProvider(fn func() []LogFileData) {
+	w.getLogs = fn
+}
+
+// SetWidebandProvider configures the preferred wideband column name.
+func (w *InjectorAnalyzerWidget) SetWidebandProvider(fn func() string) {
+	w.getWideband = fn
 }
 
 func (w *InjectorAnalyzerWidget) CreateRenderer() fyne.WidgetRenderer {
@@ -579,13 +598,20 @@ func (w *InjectorAnalyzerWidget) Recalculate() {
 	}
 
 	var files []LogFileData
-	if w.mb != nil {
+	if w.getLogs != nil {
+		files = w.getLogs()
+	} else if w.mb != nil {
 		files = w.mb.LogFiles()
+	}
+	wbSeries := ""
+	if w.getWideband != nil {
+		wbSeries = w.getWideband()
 	}
 
 	afrE00, afrE85 := loadE85AFRCalibration(w.updater)
 	res := AnalyzeInjectors(InjectorAnalysisConfig{
-		Files: files,
+		Files:          files,
+		WidebandSeries: wbSeries,
 		Model: InjectorModel{
 			InjectorConst: ic,
 			BattCorrSP:    sp,

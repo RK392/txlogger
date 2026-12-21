@@ -1466,12 +1466,10 @@ func (mw *MainWindow) openFuelAdjuster(mb *matrixbuilder.MatrixBuilder) {
 		mw.wm.Raise(w)
 		return
 	}
-	if mb == nil {
-		mb = matrixbuilder.New(mw.settings.GetMeshRenderer())
-		mb.Maps = mw.mapAxes
-	}
 	updater := &mainWindowFuelUpdater{mw: mw}
-	mb.SetFuelUpdater(updater)
+	if mb != nil {
+		mb.SetFuelUpdater(updater)
+	}
 	fa := matrixbuilder.NewFuelAdjusterWidget(mb, updater)
 	inner := multiwindow.NewInnerWindowWithIcon(winTitle, fa, theme.DocumentCreateIcon())
 	mw.wm.Add(inner)

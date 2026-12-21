@@ -4,6 +4,8 @@ import (
 	"math"
 	"strings"
 	"testing"
+
+	"fyne.io/fyne/v2/test"
 )
 
 func TestEthanolStoichAFR(t *testing.T) {
@@ -322,14 +324,79 @@ func TestCalculateFuelAdjustment_FlexFuelDeblend(t *testing.T) {
 
 func TestAutoTargetLambdaForAxesAndBinTarget(t *testing.T) {
 	xAxis := []float64{600, 660, 720, 780, 840, 900, 1050, 1400}
-	yAxis := []float64{2780}
-	mask := []bool{true, false, false, false, false, false, false, false}
+	yAxis := []float64{700, 2400, 3920, 5060, 6200}
+	maxLoad := []float64{630, 630, 630, 450, 330}
 
-	got := AutoTargetLambdaForAxes(xAxis, yAxis, mask)
-	want := []float64{1.00, 0.91, 0.89, 0.87, 0.85, 0.83, 0.80, 0.78}
-	for i := range want {
-		if math.Abs(got[i]-want[i]) > 1e-6 {
-			t.Errorf("AutoTargetLambda[%d] (%.0f mg/c) = %.3f, want %.3f", i, xAxis[i], got[i], want[i])
+	got := AutoTargetLambdaForAxesWithMaxLoad(xAxis, yAxis, maxLoad)
+
+	// Anchor rows for 660..1400 mg/c
+	wantAnchors := [][]float64{
+		{1.000, 0.915, 0.900, 0.885, 0.865, 0.845, 0.815, 0.790}, // 700 RPM (600 <= 630 -> CL)
+		{1.000, 0.910, 0.890, 0.870, 0.850, 0.830, 0.800, 0.780}, // 2400 RPM (600 <= 630 -> CL)
+		{1.000, 0.900, 0.880, 0.860, 0.840, 0.820, 0.790, 0.770}, // 3920 RPM (600 <= 630 -> CL)
+		{0.896, 0.870, 0.850, 0.830, 0.815, 0.800, 0.780, 0.760}, // 5060 RPM (600 > 450 -> tapered: 0.960 - (150/210)*0.090 = 0.896)
+		{0.862, 0.840, 0.820, 0.810, 0.800, 0.790, 0.770, 0.750}, // 6200 RPM (600 > 330 -> tapered: 0.960 - (270/330)*0.120 = 0.862)
+	}
+	for r, wantRow := range wantAnchors {
+		for c, want := range wantRow {
+			idx := r*len(xAxis) + c
+			if math.Abs(got[idx]-want) > 1e-6 {
+				t.Errorf("AutoTargetLambda[%.0f RPM, %.0f mg/c] = %.3f, want %.3f", yAxis[r], xAxis[c], got[idx], want)
+			}
+		}
+	}
+
+	// Verify 1050 mg/c Target AFR taper at Stoich = 14.27 (6.7% ethanol)
+	stoich := EthanolStoichAFR(6.7)
+	wantAFR1050 := map[int]float64{
+		1: 11.42, // 2400 RPM: 0.800 * 14.27 = 11.42
+		2: 11.27, // 3920 RPM: 0.790 * 14.27 = 11.27
+		3: 11.13, // 5060 RPM: 0.780 * 14.27 = 11.13
+		4: 10.99, // 6200 RPM: 0.770 * 14.27 = 10.99
+	}
+	for r, wantAFR := range wantAFR1050 {
+		gotAFR := math.Round(got[r*len(xAxis)+6]*stoich*100) / 100
+		if math.Abs(gotAFR-wantAFR) > 0.01 {
+			t.Errorf("1050 mg/c @ %.0f RPM Target AFR = %.2f, want %.2f", yAxis[r], gotAFR, wantAFR)
+		}
+	}
+
+	// Verify high-RPM open-loop taper below 660 mg/c (5440-6200 RPM x 360-600 mg/c)
+	hiAir := []float64{300, 360, 420, 480, 540, 600, 660}
+	hiRpm := []float64{5440, 5820, 6200}
+	hiMax := []float64{330, 330, 330}
+	hiGot := AutoTargetLambdaForAxesWithMaxLoad(hiAir, hiRpm, hiMax)
+	for r, rpm := range hiRpm {
+		// 300 mg/c <= 330 -> closed loop 1.000
+		if hiGot[r*len(hiAir)+0] != 1.000 {
+			t.Errorf("%.0f RPM @ 300 mg/c = %.3f, want 1.000", rpm, hiGot[r*len(hiAir)+0])
+		}
+		// Strictly monotonically richer from 360 -> 660 mg/c and never 1.000
+		prev := 1.000
+		for c := 1; c < len(hiAir); c++ {
+			v := hiGot[r*len(hiAir)+c]
+			if v >= prev {
+				t.Errorf("%.0f RPM @ %.0f mg/c = %.3f not strictly richer than previous %.3f", rpm, hiAir[c], v, prev)
+			}
+			prev = v
+		}
+	}
+	// Check 6200 RPM @ 360 mg/c (~13.54 AFR) and @ 600 mg/c (~12.30 AFR)
+	afr6200_360 := math.Round(hiGot[2*len(hiAir)+1]*stoich*100) / 100
+	afr6200_600 := math.Round(hiGot[2*len(hiAir)+5]*stoich*100) / 100
+	if math.Abs(afr6200_360-13.54) > 0.02 {
+		t.Errorf("6200 RPM @ 360 mg/c AFR = %.2f, want ~13.54", afr6200_360)
+	}
+	if math.Abs(afr6200_600-12.30) > 0.02 {
+		t.Errorf("6200 RPM @ 600 mg/c AFR = %.2f, want ~12.30", afr6200_600)
+	}
+
+	// Verify mask-only wrapper also produces the 2D table
+	mask := []bool{true, false, false, false, false, false, false, false}
+	gotMask := AutoTargetLambdaForAxes(xAxis, []float64{2400}, mask)
+	for c, want := range wantAnchors[1] {
+		if math.Abs(gotMask[c]-want) > 1e-6 {
+			t.Errorf("AutoTargetLambdaForAxes(2400 RPM)[%d] = %.3f, want %.3f", c, gotMask[c], want)
 		}
 	}
 
@@ -339,6 +406,218 @@ func TestAutoTargetLambdaForAxesAndBinTarget(t *testing.T) {
 	}
 	if math.Abs(binTgt[1]-math.Round((1.0/1.09)*1000)/1000) > 1e-6 {
 		t.Errorf("open-loop BinTargetLambda[1] = %.3f, want %.3f", binTgt[1], math.Round((1.0/1.09)*1000)/1000)
+	}
+}
+
+func TestDefaultTuningSettings_DPdtAndSmoothing(t *testing.T) {
+	def := DefaultTuningSettings()
+	if def.TransientWindowMS != 200.0 {
+		t.Errorf("default TransientWindowMS = %v, want 200.0", def.TransientWindowMS)
+	}
+	if def.MaxDPdtOL != 0.35 {
+		t.Errorf("default MaxDPdtOL = %v, want 0.35", def.MaxDPdtOL)
+	}
+	if def.MaxDPdtCL != 0.35 {
+		t.Errorf("default MaxDPdtCL = %v, want 0.35", def.MaxDPdtCL)
+	}
+	if def.CellXTolerancePct != 100.0 || def.CellYTolerancePct != 100.0 {
+		t.Errorf("default cell tolerances = (%v, %v), want (100, 100)", def.CellXTolerancePct, def.CellYTolerancePct)
+	}
+}
+
+func TestCalculateFuelAdjustment_BothCLAndOL(t *testing.T) {
+	// Cell 0 is closed-loop (+4% LambdaInt -> 1.04)
+	// Cell 1 is open-loop (target 0.80, measured 0.88 -> 1.10)
+	// Cell 2 is closed-loop with insufficient samples (skipped)
+	cfg := FuelAdjustmentConfig{
+		UpdateBoth:   true,
+		LearnedCL:    []float64{4.0, 9.0, 5.0},
+		CountsCL:     []int{20, 20, 2},
+		LearnedOL:    []float64{0.95, 0.88, 0.90},
+		CountsOL:     []int{20, 10, 10},
+		MinSamplesCL: 15,
+		MinSamplesOL: 5,
+		CurrentFuel:  []float64{1.00, 1.00, 1.00},
+		TargetLambda: []float64{1.00, 0.80, 1.00},
+		ClosedLoop:   []bool{true, false, true},
+		Smoothing:    1.0,
+	}
+
+	res := CalculateFuelAdjustment(cfg)
+	if res.UpdatedCells != 2 || res.UpdatedCL != 1 || res.UpdatedOL != 1 {
+		t.Fatalf("updated = %d (CL=%d, OL=%d), want 2 (CL=1, OL=1)", res.UpdatedCells, res.UpdatedCL, res.UpdatedOL)
+	}
+	if res.NewFuel[0] != 1.04 {
+		t.Errorf("CL cell 0 new fuel = %v, want 1.04", res.NewFuel[0])
+	}
+	if res.NewFuel[1] != 1.10 {
+		t.Errorf("OL cell 1 new fuel = %v, want 1.10", res.NewFuel[1])
+	}
+	if res.NewFuel[2] != 1.00 {
+		t.Errorf("under-sampled CL cell 2 new fuel = %v, want 1.00", res.NewFuel[2])
+	}
+}
+
+func TestIsOpenLoopSeries_WidebandColumns(t *testing.T) {
+	if !IsOpenLoopSeries("Lambda.External") {
+		t.Error("expected Lambda.External to be open-loop")
+	}
+	if !IsOpenLoopSeries("DisplProt.LambdaScanner") {
+		t.Error("expected DisplProt.LambdaScanner to be open-loop")
+	}
+	if !IsOpenLoopSeries("Lambda.ADScanner") {
+		t.Error("expected Lambda.ADScanner to be open-loop")
+	}
+	if IsOpenLoopSeries("Lambda.LambdaInt") {
+		t.Error("Lambda.LambdaInt must not be treated as open-loop")
+	}
+}
+
+func TestPreprocess_SelectedWidebandSeriesLambdaScanner(t *testing.T) {
+	// Log has BOTH Lambda.External (0.90) and DisplProt.LambdaScanner (0.82).
+	// Selecting DisplProt.LambdaScanner must bin 0.82, not Lambda.External.
+	n := 20
+	times := make([]float64, n)
+	maf := make([]float64, n)
+	rpm := make([]float64, n)
+	tEng := make([]float64, n)
+	tAir := make([]float64, n)
+	lamExt := make([]float64, n)
+	lamScan := make([]float64, n)
+	for i := 0; i < n; i++ {
+		times[i] = float64(i) * 0.1
+		maf[i] = 900
+		rpm[i] = 3920
+		tEng[i] = 85
+		tAir[i] = 30
+		lamExt[i] = 0.90
+		lamScan[i] = 0.82
+	}
+	lf := LogFileData{
+		Name:  "scanner_test.csv",
+		Times: times,
+		N:     n,
+		Series: map[string][]float64{
+			"MAF.m_AirInlet":          maf,
+			"ActualIn.n_Engine":       rpm,
+			"ActualIn.T_Engine":       tEng,
+			"ActualIn.T_AirInlet":     tAir,
+			"Lambda.External":         lamExt,
+			"DisplProt.LambdaScanner": lamScan,
+		},
+	}
+
+	cfg := DefaultTuningSettings()
+	cfg.EnableWidebandLagShift = false
+	cfg.MinValidSamplesOL = 5
+
+	prepScan := PreprocessAndBinFuelData([]LogFileData{lf}, "DisplProt.LambdaScanner", []float64{900}, []float64{3920}, []bool{false}, 100, 100, cfg, nil)
+	if prepScan.ValidCounts[0] != n {
+		t.Fatalf("expected %d valid samples for DisplProt.LambdaScanner, got %d", n, prepScan.ValidCounts[0])
+	}
+	if math.Abs(prepScan.Values[0]-0.82) > 1e-6 {
+		t.Errorf("DisplProt.LambdaScanner binned value = %.3f, want 0.820", prepScan.Values[0])
+	}
+
+	prepExt := PreprocessAndBinFuelData([]LogFileData{lf}, "Lambda.External", []float64{900}, []float64{3920}, []bool{false}, 100, 100, cfg, nil)
+	if math.Abs(prepExt.Values[0]-0.90) > 1e-6 {
+		t.Errorf("Lambda.External binned value = %.3f, want 0.900", prepExt.Values[0])
+	}
+}
+
+func TestFuelAdjusterStandalone_MultiLogBothCLAndOL(t *testing.T) {
+	test.NewTempApp(t)
+
+	fa := NewFuelAdjusterWidget(nil, nil)
+	if fa.sourceMode != sourceModeBoth {
+		t.Fatalf("default sourceMode = %q, want %q", fa.sourceMode, sourceModeBoth)
+	}
+	if fa.widebandSeries != defaultWidebandSeries {
+		t.Fatalf("default widebandSeries = %q, want %q", fa.widebandSeries, defaultWidebandSeries)
+	}
+
+	fa.settings.EnableWidebandLagShift = false
+	fa.settings.MinValidSamplesCL = 5
+	fa.settings.MinValidSamplesOL = 5
+	fa.smoothing = 1.0
+
+	// Log 1: Closed-loop cruise at 2400 RPM, 300 mg/c with +6% LambdaInt
+	makeLog := func(name string, n int, rpmVal, mafVal, lamIntVal, lamExtVal, lamScanVal, ethVal float64) LogFileData {
+		times := make([]float64, n)
+		rpm := make([]float64, n)
+		maf := make([]float64, n)
+		tEng := make([]float64, n)
+		tAir := make([]float64, n)
+		lamInt := make([]float64, n)
+		lamExt := make([]float64, n)
+		lamScan := make([]float64, n)
+		eth := make([]float64, n)
+		for i := 0; i < n; i++ {
+			times[i] = float64(i) * 0.1
+			rpm[i] = rpmVal
+			maf[i] = mafVal
+			tEng[i] = 86
+			tAir[i] = 28
+			lamInt[i] = lamIntVal
+			lamExt[i] = lamExtVal
+			lamScan[i] = lamScanVal
+			eth[i] = ethVal
+		}
+		return LogFileData{
+			Name:  name,
+			Times: times,
+			N:     n,
+			Series: map[string][]float64{
+				"ActualIn.n_Engine":       rpm,
+				"MAF.m_AirInlet":          maf,
+				"ActualIn.T_Engine":       tEng,
+				"ActualIn.T_AirInlet":     tAir,
+				"Lambda.LambdaInt":        lamInt,
+				"Lambda.External":         lamExt,
+				"DisplProt.LambdaScanner": lamScan,
+				"E85.X_EthanolActual":     eth,
+			},
+		}
+	}
+
+	// Row 5 = 2400 RPM, Col 5 = 300 mg/c (closed-loop)
+	// Row 9 = 3920 RPM, Col 15 = 900 mg/c (open-loop, target lambda = 0.820)
+	log1 := makeLog("cruise.csv", 10, 2400, 300, 6.0, 1.00, 1.00, 67)
+	log2 := makeLog("pull.csv", 10, 3920, 900, 0.0, 0.902, 0.820, 67)
+	fa.AddLogFiles(log1, log2)
+
+	if !fa.hasAutoEthanol || math.Abs(fa.ethanolPct-6.7) > 0.1 {
+		t.Errorf("auto ethanol = %.1f (has=%v), want 6.7", fa.ethanolPct, fa.hasAutoEthanol)
+	}
+	if fa.result.UpdatedCL != 1 || fa.result.UpdatedOL != 1 || fa.result.UpdatedCells != 2 {
+		t.Fatalf("updated = %d (CL=%d, OL=%d), want 2 (CL=1, OL=1)",
+			fa.result.UpdatedCells, fa.result.UpdatedCL, fa.result.UpdatedOL)
+	}
+
+	cols := len(fa.xAxis)
+	clIdx := 5*cols + 5
+	olIdx := 9*cols + 15
+	// With auto-detected E=6.7% (w=6.7/85), flex-fuel de-blending yields:
+	// CL (+6%): (1.06 - w*1.00)/(1-w) = 1.065 -> 1.07
+	if fa.result.NewFuel[clIdx] != 1.07 {
+		t.Errorf("CL cell [2400 RPM, 300 mg/c] = %.2f, want 1.07", fa.result.NewFuel[clIdx])
+	}
+	// OL at 3920 RPM, 900 mg/c: target lambda = 0.820, Lambda.External = 0.902 (+10%):
+	// (1.10 - w*1.00)/(1-w) = 1.109 -> 1.11
+	if fa.result.NewFuel[olIdx] != 1.11 {
+		t.Errorf("OL cell [3920 RPM, 900 mg/c] (Lambda.External) = %.2f, want 1.11", fa.result.NewFuel[olIdx])
+	}
+
+	// Switch wideband column to DisplProt.LambdaScanner (0.820 == target 0.820 -> ratio 1.00 -> newFuel = 1.00)
+	fa.widebandSelect.SetSelected("DisplProt.LambdaScanner")
+	if fa.result.NewFuel[olIdx] != 1.00 {
+		t.Errorf("OL cell [3920 RPM, 900 mg/c] (LambdaScanner) = %.2f, want 1.00", fa.result.NewFuel[olIdx])
+	}
+
+	// Clear logs cleanly resets updates
+	fa.ClearLogs()
+	if fa.result.UpdatedCells != 0 {
+		t.Errorf("after ClearLogs UpdatedCells = %d, want 0", fa.result.UpdatedCells)
 	}
 }
 

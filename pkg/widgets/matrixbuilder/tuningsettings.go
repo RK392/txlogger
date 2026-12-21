@@ -51,11 +51,13 @@ type TuningSettings struct {
 	MaxLagClampSec         float64 `json:"max_lag_clamp_sec"`
 
 	// Cell Aggregation & Safety Guardrails
-	AggregationMethod     string `json:"aggregation_method"` // "Median" or "Mean"
-	MinValidSamples       int    `json:"min_valid_samples,omitempty"`
-	MinValidSamplesCL     int    `json:"min_valid_samples_cl"`
-	MinValidSamplesOL     int    `json:"min_valid_samples_ol"`
-	ProtectHighRPMThermal bool   `json:"protect_high_rpm_thermal"`
+	AggregationMethod     string  `json:"aggregation_method"` // "Median" or "Mean"
+	MinValidSamples       int     `json:"min_valid_samples,omitempty"`
+	MinValidSamplesCL     int     `json:"min_valid_samples_cl"`
+	MinValidSamplesOL     int     `json:"min_valid_samples_ol"`
+	CellXTolerancePct     float64 `json:"cell_x_tolerance_pct,omitempty"`
+	CellYTolerancePct     float64 `json:"cell_y_tolerance_pct,omitempty"`
+	ProtectHighRPMThermal bool    `json:"protect_high_rpm_thermal"`
 
 	// Live Tune Gear & Torque Gate Overrides
 	GearLockupMarginNm  float64   `json:"gear_lockup_margin_nm,omitempty"`
@@ -92,6 +94,8 @@ func DefaultTuningSettings() TuningSettings {
 		MinValidSamples:        15,
 		MinValidSamplesCL:      15,
 		MinValidSamplesOL:      5,
+		CellXTolerancePct:      100.0,
+		CellYTolerancePct:      100.0,
 		ProtectHighRPMThermal:  true,
 		GearLockupMarginNm:     10.0,
 		FallbackMgCPerNm:       3.1,
@@ -140,6 +144,12 @@ func LoadTuningSettingsFrom(path string) TuningSettings {
 	}
 	if s.TransientWindowMS < 0 {
 		s.TransientWindowMS = 0
+	}
+	if s.CellXTolerancePct < 1 || s.CellXTolerancePct > 100 {
+		s.CellXTolerancePct = DefaultTuningSettings().CellXTolerancePct
+	}
+	if s.CellYTolerancePct < 1 || s.CellYTolerancePct > 100 {
+		s.CellYTolerancePct = DefaultTuningSettings().CellYTolerancePct
 	}
 	return s
 }
@@ -264,6 +274,8 @@ func ShowTuningSettingsDialog(
 	minSamplesCL.SetText(strconv.Itoa(current.MinValidSamplesCL))
 	minSamplesOL := widget.NewEntry()
 	minSamplesOL.SetText(strconv.Itoa(current.MinValidSamplesOL))
+	cellXTol := newFloatEntry(current.CellXTolerancePct, 0)
+	cellYTol := newFloatEntry(current.CellYTolerancePct, 0)
 	protectThermal := widget.NewCheck("Protect High-RPM Open-Loop Thermal Enrichment (360-600 mg/c, >4300 RPM)", nil)
 	protectThermal.SetChecked(current.ProtectHighRPMThermal)
 
@@ -292,6 +304,8 @@ func ShowTuningSettingsDialog(
 		aggSelect.SetSelected(s.AggregationMethod)
 		minSamplesCL.SetText(strconv.Itoa(s.MinValidSamplesCL))
 		minSamplesOL.SetText(strconv.Itoa(s.MinValidSamplesOL))
+		cellXTol.SetText(fmtFloat(s.CellXTolerancePct, 0))
+		cellYTol.SetText(fmtFloat(s.CellYTolerancePct, 0))
 		protectThermal.SetChecked(s.ProtectHighRPMThermal)
 	}
 
@@ -329,6 +343,8 @@ func ShowTuningSettingsDialog(
 			MinValidSamples:        minCL,
 			MinValidSamplesCL:      minCL,
 			MinValidSamplesOL:      minOL,
+			CellXTolerancePct:      toleranceOrDefault(parseFloat(cellXTol, def.CellXTolerancePct)),
+			CellYTolerancePct:      toleranceOrDefault(parseFloat(cellYTol, def.CellYTolerancePct)),
 			ProtectHighRPMThermal:  protectThermal.Checked,
 		}
 	}
@@ -372,6 +388,8 @@ func ShowTuningSettingsDialog(
 		widget.NewFormItem("Aggregation Method", aggSelect),
 		widget.NewFormItem("Min Samples per Cell (Closed-Loop)", minSamplesCL),
 		widget.NewFormItem("Min Samples per Cell (Open-Loop)", minSamplesOL),
+		widget.NewFormItem("Cell Binning Tolerance X (%)", cellXTol),
+		widget.NewFormItem("Cell Binning Tolerance Y (%)", cellYTol),
 	)
 
 	resetBtn := widget.NewButtonWithIcon("Reset to Defaults", theme.ViewRefreshIcon(), func() {

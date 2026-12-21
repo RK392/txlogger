@@ -325,19 +325,26 @@ func (w *Widget) computeProposals(samples []PullSample, targetMgC float64) {
 			yAxis = sy.Float64s()
 		}
 		curMap := sym.Float64s()
-		var mask []bool
+		maxLoadPerRow := make([]float64, len(yAxis))
 		if ml := fw.GetByName("LambdaCal.MaxLoadNormTab"); ml != nil && len(ml.Float64s()) > 0 {
 			rpmLim := matrixbuilder.DefaultClosedLoopRpm
-			if sr := fw.GetByName("LambdaCal.n_EngYSP"); sr != nil && len(sr.Float64s()) == len(ml.Float64s()) {
+			if sr := fw.GetByName("LambdaCal.RpmSp"); sr != nil && len(sr.Float64s()) == len(ml.Float64s()) {
+				rpmLim = sr.Float64s()
+			} else if sr := fw.GetByName("LambdaCal.n_EngYSP"); sr != nil && len(sr.Float64s()) == len(ml.Float64s()) {
 				rpmLim = sr.Float64s()
 			} else if len(yAxis) == len(ml.Float64s()) {
 				rpmLim = yAxis
 			}
-			mask = matrixbuilder.GetClosedLoopMask(xAxis, yAxis, rpmLim, ml.Float64s())
+			mlVals := ml.Float64s()
+			for r, rpm := range yAxis {
+				maxLoadPerRow[r] = matrixbuilder.Lookup1D(rpmLim, mlVals, rpm)
+			}
 		} else {
-			mask = matrixbuilder.GetClosedLoopMask(xAxis, yAxis, matrixbuilder.DefaultClosedLoopRpm, matrixbuilder.DefaultClosedLoopMaxLoad)
+			for r, rpm := range yAxis {
+				maxLoadPerRow[r] = matrixbuilder.Lookup1D(matrixbuilder.DefaultClosedLoopRpm, matrixbuilder.DefaultClosedLoopMaxLoad, rpm)
+			}
 		}
-		tgtLam := matrixbuilder.AutoTargetLambdaForAxes(xAxis, yAxis, mask)
+		tgtLam := matrixbuilder.AutoTargetLambdaForAxesWithMaxLoad(xAxis, yAxis, maxLoadPerRow)
 		w.fuelProposal = ComputeLiveFuelProposal(
 			samples, targetMgC, xAxis, yAxis, curMap, tgtLam,
 			w.gate, w.cfg.Settings, w.session.MaxFuelStepPct,
