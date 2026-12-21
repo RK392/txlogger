@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -239,13 +240,28 @@ func TestGearAndTorqueGate(t *testing.T) {
 		t.Errorf("G3 unlocked (7) 1150 mg/c = %+v, want HOLD TORQUE_CAP_SLIP_GEAR", r)
 	}
 
-	// Mid-pull slip transitions (11->7, 12->8, 13->9) -> SLIP_DETECTED
+	// Mid-pull slip transitions (11->7, 12->8, 13->9) under active throttle -> SLIP_DETECTED
 	for _, pair := range [][2]int{{11, 7}, {12, 8}, {13, 9}} {
 		r = gate.EvaluateSample(SampleGateInput{
-			HasGearChannel: true, PrevGearCode: pair[0], GearCode: pair[1], TargetMgC: 900, RPM: 3500,
+			HasGearChannel: true, PrevGearCode: pair[0], GearCode: pair[1],
+			HasPedal: true, PedalOut: 95.0, TargetMgC: 900, RPM: 3500,
 		})
 		if r.Accepted || r.RejectReason != RejectSlipDetected || r.Decision != GateWarnSlip {
-			t.Errorf("slip %d->%d = %+v, want WARN SLIP_DETECTED", pair[0], pair[1], r)
+			t.Errorf("active-throttle slip %d->%d = %+v, want WARN SLIP_DETECTED", pair[0], pair[1], r)
+		}
+	}
+
+	// Lift-off lockup release (11->7, 12->8, 13->9) with Pedal <= 50% must NOT flag SLIP_DETECTED
+	for _, pair := range [][2]int{{11, 7}, {12, 8}, {13, 9}} {
+		r = gate.EvaluateSample(SampleGateInput{
+			HasGearChannel: true, PrevGearCode: pair[0], GearCode: pair[1],
+			HasPedal: true, PedalOut: 10.0, TargetMgC: 400, RPM: 3500,
+		})
+		if r.RejectReason == RejectSlipDetected || r.Decision == GateWarnSlip {
+			t.Errorf("lift-off release %d->%d at 10%% pedal falsely triggered SLIP_DETECTED: %+v", pair[0], pair[1], r)
+		}
+		if !r.Accepted {
+			t.Errorf("lift-off release %d->%d below unlocked cap should not be rejected as slip: %+v", pair[0], pair[1], r)
 		}
 	}
 
@@ -533,12 +549,386 @@ func TestKnockFilterActivePullAndFuelPolicy(t *testing.T) {
 		t.Errorf("expected positive enrichment delta, got %+.2f", fp.Deltas[0])
 	}
 
-	// Severe active-pull knock (-4.5°) in Fuel mode MUST block.
+	// Severe active-pull knock (-4.5°) in Fuel mode:
+	// - Enrichment (delta > 0) is STILL allowed & uploaded (never hard-blocked)
+	// - KnockDetected = true so Auto-Tune holds the current column until knock-free.
 	severeKnock := append([]PullSample(nil), cleanPull...)
 	severeKnock[3].IgnOffset = -4.5
 	severeKnock[4].IgnOffset = -4.5
 	fpSev := ComputeLiveFuelProposal(severeKnock, 660, []float64{660}, []float64{2780}, []float64{1.09}, []float64{0.91}, gate, settings, 5.0)
-	if !fpSev.KnockBlocked {
-		t.Fatal("expected severe knock (< -4.0°) to hard-block Fuel upload")
+	if fpSev.KnockBlocked {
+		t.Fatalf("expected severe knock Fuel enrichment to NOT be hard-blocked, got reason=%q", fpSev.KnockReason)
+	}
+	if !fpSev.KnockDetected {
+		t.Fatal("expected KnockDetected=true on severe knock")
+	}
+	if fpSev.Deltas[0] <= 0 {
+		t.Errorf("expected positive enrichment delta on severe lean knock, got %+.2f", fpSev.Deltas[0])
+	}
+}
+
+func TestPostKnockLeanLockoutAndAutoFuelHoldColumn(t *testing.T) {
+	gate := DefaultGearGateConfig()
+	settings := matrixbuilder.DefaultTuningSettings()
+	settings.EnableWidebandLagShift = false
+	settings.MinValidSamplesOL = 2
+
+	// Two open-loop RPM rows at 780 mg/c:
+	//   Cell 0 (3500 RPM): knocked cell with rich KnkFuelCal spikes inside 0.75s window + lean-out attempt -> lean-out stripped (delta = 0)
+	//   Cell 1 (4500 RPM): genuinely lean readings inside 0.75s post-knock window -> positive enrichment allowed (delta > 0)
+	xAxis := []float64{780}
+	yAxis := []float64{3500, 4500}
+	curMap := []float64{1.20, 1.15}
+	tgtLam := []float64{0.86, 0.84}
+
+	samples := []PullSample{
+		// Earlier pre-knock rich samples at Cell 0 (3500 RPM) would normally push delta < 0
+		{TimeSec: 0.10, RPM: 3500, MAF: 780, PedalOut: 99, VehicleSpeed: 80, HasVehicleSpeed: true, IgnOffset: 0.0, LambdaExternal: 0.80, HasGear: true, GearCode: 11, TEngine: 85},
+		{TimeSec: 0.20, RPM: 3500, MAF: 780, PedalOut: 99, VehicleSpeed: 82, HasVehicleSpeed: true, IgnOffset: 0.0, LambdaExternal: 0.80, HasGear: true, GearCode: 11, TEngine: 85},
+		// Knock event at t=1.00s on Cell 0 (severe -4.5°)
+		{TimeSec: 1.00, RPM: 3500, MAF: 780, PedalOut: 99, VehicleSpeed: 85, HasVehicleSpeed: true, IgnOffset: -4.5, LambdaExternal: 0.78, HasGear: true, GearCode: 11, TEngine: 85},
+		// Non-knocking multiplexed cylinders within 0.75s post-knock window seeing KnkFuelCal rich spike (0.76 < 0.86)
+		{TimeSec: 1.20, RPM: 3500, MAF: 780, PedalOut: 99, VehicleSpeed: 88, HasVehicleSpeed: true, IgnOffset: 0.0, LambdaExternal: 0.76, HasGear: true, GearCode: 11, TEngine: 85},
+		{TimeSec: 1.40, RPM: 3500, MAF: 780, PedalOut: 99, VehicleSpeed: 90, HasVehicleSpeed: true, IgnOffset: 0.0, LambdaExternal: 0.77, HasGear: true, GearCode: 11, TEngine: 85},
+		// Genuinely lean readings at Cell 1 (4500 RPM) STILL inside 0.75s window (t=1.50, 1.60 <= 1.75):
+		// Lambda.External (0.91) > TargetLambda (0.84) -> allowed to enrich!
+		{TimeSec: 1.50, RPM: 4500, MAF: 780, PedalOut: 99, VehicleSpeed: 95, HasVehicleSpeed: true, IgnOffset: 0.0, LambdaExternal: 0.91, HasGear: true, GearCode: 11, TEngine: 85},
+		{TimeSec: 1.60, RPM: 4500, MAF: 780, PedalOut: 99, VehicleSpeed: 98, HasVehicleSpeed: true, IgnOffset: 0.0, LambdaExternal: 0.91, HasGear: true, GearCode: 11, TEngine: 85},
+		// Normal AW55-50 lift-off lockup release 11->7 at Pedal=5% during tail must NOT register as slip
+		{TimeSec: 2.00, RPM: 4200, MAF: 200, PedalOut: 5, VehicleSpeed: 96, HasVehicleSpeed: true, IgnOffset: 0.0, LambdaExternal: 1.00, HasGear: true, GearCode: 7, TEngine: 85},
+	}
+
+	fp := ComputeLiveFuelProposal(samples, 780, xAxis, yAxis, curMap, tgtLam, gate, settings, 3.0)
+	if fp.RejectedSlip != 0 {
+		t.Errorf("lift-off 11->7 at 5%% pedal caused RejectedSlip=%d, want 0", fp.RejectedSlip)
+	}
+	if !fp.KnockDetected {
+		t.Fatal("expected KnockDetected=true")
+	}
+	if fp.KnockBlocked {
+		t.Fatal("expected KnockBlocked=false so valid enrichment can still upload")
+	}
+	// Cell 0 lean-out must be stripped to 0 (and rich post-knock rows excluded)
+	if fp.Deltas[0] != 0 || fp.ProposedMap[0] != curMap[0] {
+		t.Errorf("knocked Cell 0 lean-out not stripped: delta=%+.2f proposed=%.2f want 0 / %.2f", fp.Deltas[0], fp.ProposedMap[0], curMap[0])
+	}
+	if fp.LeanDeltasFiltered != 1 {
+		t.Errorf("LeanDeltasFiltered = %d, want 1", fp.LeanDeltasFiltered)
+	}
+	// Cell 1 genuine lean reading inside 0.75s window must produce positive enrichment
+	if fp.Deltas[1] <= 0 || fp.ProposedMap[1] <= curMap[1] {
+		t.Errorf("Cell 1 genuine lean enrichment lost: delta=%+.2f proposed=%.2f", fp.Deltas[1], fp.ProposedMap[1])
+	}
+
+	// Auto-Tune decision: upload enrichment, hold ColIdx (ShouldAdvance=false), stay armed with warning!
+	at := NewAutoTuner(DefaultAutoTuneConfig())
+	gen, _, _, err := at.Start([]float64{660, 780, 900})
+	if err != nil {
+		t.Fatal(err)
+	}
+	at.colIdx = 1 // 780 mg/c
+	at.phase = AutoUploading
+
+	outcome := DecideAutoFuelOutcome(fp, 780)
+	if !outcome.ShouldUpload {
+		t.Error("expected ShouldUpload=true to upload valid positive enrichment")
+	}
+	if outcome.ShouldAdvance {
+		t.Error("expected ShouldAdvance=false to hold 780 mg/c until knock-free")
+	}
+	if !strings.Contains(outcome.Warning, "KNOCK WARNING") || !strings.Contains(outcome.Warning, "780") {
+		t.Errorf("unexpected warning banner: %q", outcome.Warning)
+	}
+
+	// Complete upload with advance=false -> stays armed on ColIdx 1 (780 mg/c)
+	at.SetWarning(outcome.Warning)
+	colIdx, tgt, _, _, ok := at.CompleteUpload(gen, outcome.ShouldAdvance)
+	if !ok || !at.Active() || at.Phase() != AutoWaitingPull {
+		t.Fatalf("expected AutoTuner to stay armed in AutoWaitingPull, got active=%v phase=%s", at.Active(), at.Phase())
+	}
+	if colIdx != 1 || tgt != 780 {
+		t.Errorf("expected AutoTuner to hold colIdx=1 (780 mg/c), got colIdx=%d (%.0f mg/c)", colIdx, tgt)
+	}
+	if !strings.Contains(at.StatusText(time.Now()), "KNOCK WARNING") {
+		t.Errorf("StatusText missing KNOCK WARNING: %q", at.StatusText(time.Now()))
+	}
+
+	// Follow-up knock-free pull clears warning and advances to 900 mg/c
+	cleanOutcome := DecideAutoFuelOutcome(FuelProposal{ValidSamples: 10, UpdatedCells: 0}, 780)
+	if !cleanOutcome.ShouldAdvance || cleanOutcome.Warning != "" {
+		t.Fatalf("knock-free pull should advance and clear warning: %+v", cleanOutcome)
+	}
+	at.phase = AutoUploading
+	at.SetWarning(cleanOutcome.Warning)
+	colIdx, tgt, _, _, ok = at.CompleteUpload(gen, cleanOutcome.ShouldAdvance)
+	if !ok || colIdx != 2 || tgt != 900 {
+		t.Errorf("after knock-free pull expected colIdx=2 (900 mg/c), got colIdx=%d (%.0f mg/c)", colIdx, tgt)
+	}
+}
+
+func TestBoostSteadyStateUnderboostAndKnockHold(t *testing.T) {
+	gate := DefaultGearGateConfig()
+	settings := matrixbuilder.DefaultTuningSettings()
+	setLoadX := []float64{1050}
+	rpmY := []float64{3500}
+	curReg := []float64{50.0}
+
+	// Spool-up (< 0.8s after WOT or |dP/dt| > 0.35 bar/s) must be excluded as spool error,
+	// whereas steady-state underboost (>= 0.8s after WOT AND |dP/dt| <= 0.35 bar/s) must be
+	// included so RegMap steps up toward target PWM (clamped by +3.0% PWM).
+	samples := []PullSample{
+		// WOT onset at t=1.0s: fast pressure climb (spool-up -> excluded)
+		{TimeSec: 1.00, RPM: 3500, MAF: 700, MAFBoost: 700, BoostSetValue: 1050, PressBar: 1.20, OutPWMBst: 80.0, PedalOut: 99, HasGear: true, GearCode: 11},
+		{TimeSec: 1.25, RPM: 3500, MAF: 820, MAFBoost: 820, BoostSetValue: 1050, PressBar: 1.45, OutPWMBst: 80.0, PedalOut: 99, HasGear: true, GearCode: 11}, // dP/dt=1.0, elapsed=0.25s
+		{TimeSec: 1.70, RPM: 3500, MAF: 955, MAFBoost: 955, BoostSetValue: 1050, PressBar: 1.69, OutPWMBst: 62.0, PedalOut: 99, HasGear: true, GearCode: 11}, // elapsed=0.70s < 0.8s -> excluded
+		// Steady-state underboost at t=1.90s & t=2.15s (elapsed >= 0.8s, |dP/dt| <= 0.05 <= 0.35)
+		{TimeSec: 1.90, RPM: 3500, MAF: 960, MAFBoost: 960, BoostSetValue: 1050, PressBar: 1.70, OutPWMBst: 62.0, PedalOut: 99, HasGear: true, GearCode: 11},
+		{TimeSec: 2.15, RPM: 3500, MAF: 965, MAFBoost: 965, BoostSetValue: 1050, PressBar: 1.71, OutPWMBst: 62.0, PedalOut: 99, HasGear: true, GearCode: 11},
+	}
+
+	bp := ComputeLiveBoostProposal(samples, 1050, setLoadX, rpmY, curReg, gate, settings, 0.60, false, 3.0)
+	if bp.ValidSamples != 2 {
+		t.Fatalf("expected 2 steady-state underboost samples included (and 3 spool-up excluded), got %d", bp.ValidSamples)
+	}
+	if bp.SpoolErrorMgC <= 0 {
+		t.Errorf("expected non-zero SpoolErrorMgC from spool-up rows, got %v", bp.SpoolErrorMgC)
+	}
+	// Clamped to +3.0% step -> 53.0% PWM
+	if math.Abs(bp.ProposedRegMap[0]-53.0) > 1e-6 {
+		t.Errorf("steady-state underboost ProposedRegMap[0] = %.1f%%, want 53.0%%", bp.ProposedRegMap[0])
+	}
+
+	// Same pull with active-pull knock: PWM increases (delta > 0) MUST be blocked and column held,
+	// without disarming Auto-Tune.
+	knockedSamples := append([]PullSample(nil), samples...)
+	knockedSamples[4].IgnOffset = -1.5
+	bpKnk := ComputeLiveBoostProposal(knockedSamples, 1050, setLoadX, rpmY, curReg, gate, settings, 0.60, false, 3.0)
+	if !bpKnk.KnockDetected {
+		t.Fatal("expected Boost KnockDetected=true")
+	}
+	if bpKnk.Deltas[0] > 0 || bpKnk.ProposedRegMap[0] > curReg[0] {
+		t.Errorf("Boost knock failed to block PWM increase: delta=%+.1f proposed=%.1f", bpKnk.Deltas[0], bpKnk.ProposedRegMap[0])
+	}
+	boostOut := DecideAutoBoostOutcome(bpKnk, 1050)
+	if boostOut.ShouldUpload || boostOut.ShouldAdvance {
+		t.Errorf("Boost knocked pull must not upload increases or advance: %+v", boostOut)
+	}
+	if !strings.Contains(boostOut.Warning, "KNOCK WARNING") {
+		t.Errorf("expected KNOCK WARNING on Boost knock, got %q", boostOut.Warning)
+	}
+}
+
+func TestAutoTuneStopSoundEmitted(t *testing.T) {
+	startPCM := generateStartAlertPCM()
+	stopPCM := generateStopAlertPCM()
+	if len(startPCM) == 0 || len(startPCM)%4 != 0 {
+		t.Fatalf("invalid start alert PCM length: %d", len(startPCM))
+	}
+	if len(stopPCM) != len(startPCM) {
+		t.Fatalf("expected matching start/stop PCM length, got %d vs %d", len(startPCM), len(stopPCM))
+	}
+	if bytes.Equal(startPCM, stopPCM) {
+		t.Fatal("expected start (ascending) and stop (descending) PCM waveforms to differ")
+	}
+	nonZero := false
+	for _, b := range stopPCM {
+		if b != 0 {
+			nonZero = true
+			break
+		}
+	}
+	if !nonZero {
+		t.Fatal("expected non-silent stop alert PCM waveform")
+	}
+
+	origHook := playAutoTuneStopSound
+	defer func() { playAutoTuneStopSound = origHook }()
+
+	beepCount := 0
+	playAutoTuneStopSound = func() { beepCount++ }
+
+	w := &Widget{autoTuner: NewAutoTuner(DefaultAutoTuneConfig())}
+	// Stopping when idle must NOT emit sound
+	w.stopAutoTune("idle")
+	if beepCount != 0 {
+		t.Fatalf("expected 0 beeps when already idle, got %d", beepCount)
+	}
+	// Stopping an active Auto-Tune session MUST emit sound once
+	if _, _, _, err := w.autoTuner.Start([]float64{660, 780}); err != nil {
+		t.Fatal(err)
+	}
+	w.stopAutoTune("stopped")
+	if beepCount != 1 {
+		t.Fatalf("expected 1 beep when stopping active Auto-Tune, got %d", beepCount)
+	}
+}
+
+func TestLiveFuelInterpolatesOpenLoopTargetLambda(t *testing.T) {
+	gate := DefaultGearGateConfig()
+	gate.M5GearLimTab = []float64{460, 460}
+	settings := matrixbuilder.DefaultTuningSettings()
+	settings.EnableWidebandLagShift = false
+	settings.MinValidSamplesOL = 3
+
+	// Breakpoints 1050 and 1400 mg/c at 3920 RPM (targets 0.790 and 0.770).
+	// Sample at MAF = 1280 mg/c (nearest cell = 1400):
+	// Interpolated target = 0.790 + ((1280-1050)/(1400-1050))*(0.770-0.790) = 0.776857.
+	xAxis := []float64{1050, 1400}
+	yAxis := []float64{3920}
+	curMap := []float64{1.20, 1.20}
+	tgtLam := []float64{0.790, 0.770}
+	interpTgt := 0.790 + ((1280.0-1050.0)/(1400.0-1050.0))*(0.770-0.790)
+
+	// 1. On-target at 1280 mg/c -> MUST yield 0.00 delta (no false enrichment toward 0.770)
+	var onTarget []PullSample
+	for i := 0; i < 5; i++ {
+		onTarget = append(onTarget, PullSample{
+			TimeSec: float64(i) * 0.1, RPM: 3920, MAF: 1280, PedalOut: 99,
+			VehicleSpeed: 100, HasVehicleSpeed: true, LambdaExternal: interpTgt,
+			HasGear: true, GearCode: 11, TEngine: 85,
+		})
+	}
+	fpOK := ComputeLiveFuelProposal(onTarget, 1300, xAxis, yAxis, curMap, tgtLam, gate, settings, 5.0)
+	if fpOK.ValidSamples != 5 {
+		t.Fatalf("expected 5 valid samples at 1280 mg/c, got %d", fpOK.ValidSamples)
+	}
+	if fpOK.Deltas[1] != 0 {
+		t.Errorf("on-target 1280 mg/c produced delta=%+.2f on 1400 col, want 0.00", fpOK.Deltas[1])
+	}
+
+	// 2. +5% lean relative to interpolated target -> MUST yield +5% on 1400 col (1.20 * 1.05 = 1.26)
+	var leanPull []PullSample
+	for i := 0; i < 5; i++ {
+		leanPull = append(leanPull, PullSample{
+			TimeSec: float64(i) * 0.1, RPM: 3920, MAF: 1280, PedalOut: 99,
+			VehicleSpeed: 100, HasVehicleSpeed: true, LambdaExternal: interpTgt * 1.05,
+			HasGear: true, GearCode: 11, TEngine: 85,
+		})
+	}
+	fpLean := ComputeLiveFuelProposal(leanPull, 1300, xAxis, yAxis, curMap, tgtLam, gate, settings, 5.0)
+	if fpLean.ProposedMap[1] != 1.26 {
+		t.Errorf("+5%% lean 1280 mg/c proposed 1400 col = %.2f, want 1.26", fpLean.ProposedMap[1])
+	}
+}
+
+func TestAutoTunerLifecycleAndWrapAround(t *testing.T) {
+	at := NewAutoTuner(DefaultAutoTuneConfig())
+	if at.Active() || at.Phase() != AutoIdle {
+		t.Fatalf("expected initial AutoIdle, got active=%v phase=%s", at.Active(), at.Phase())
+	}
+
+	// Unsorted columns must be sorted ascending so we start at the smallest target (660).
+	gen, firstTarget, sorted, err := at.Start([]float64{900, 660, 780})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if firstTarget != 660 || len(sorted) != 3 || sorted[0] != 660 || sorted[2] != 900 {
+		t.Fatalf("expected sorted [660 780 900] starting at 660, got first=%.0f sorted=%v", firstTarget, sorted)
+	}
+
+	t0 := time.Date(2026, 12, 21, 21, 0, 0, 0, time.UTC)
+
+	// 1. Pre-pull cruise samples
+	at.OnSample(PullSample{PedalOut: 25, RPM: 2500, MAF: 300}, t0)
+	at.OnSample(PullSample{PedalOut: 30, RPM: 2550, MAF: 320}, t0.Add(200*time.Millisecond))
+
+	// 2. Brief WOT blip (< 1.0s) must be ignored and return to AutoWaitingPull
+	at.OnSample(PullSample{PedalOut: 99.0, RPM: 2600, MAF: 600}, t0.Add(400*time.Millisecond))
+	if at.Phase() != AutoPullPending {
+		t.Fatalf("expected AutoPullPending on WOT onset, got %s", at.Phase())
+	}
+	at.OnSample(PullSample{PedalOut: 99.0, RPM: 2800, MAF: 650}, t0.Add(1100*time.Millisecond)) // 0.7s
+	if at.Phase() != AutoPullPending {
+		t.Fatalf("expected AutoPullPending at 0.7s WOT, got %s", at.Phase())
+	}
+	at.OnSample(PullSample{PedalOut: 50.0, RPM: 2850, MAF: 400}, t0.Add(1200*time.Millisecond))
+	if at.Phase() != AutoWaitingPull {
+		t.Fatalf("expected brief <1s blip to return to AutoWaitingPull, got %s", at.Phase())
+	}
+
+	// 3. Real pull: Out.X_AccPedal > 98% for >= 1.0s
+	pullStart := t0.Add(2 * time.Second)
+	at.OnSample(PullSample{PedalOut: 98.5, RPM: 2500, MAF: 660}, pullStart)
+	at.OnSample(PullSample{PedalOut: 99.5, RPM: 3200, MAF: 660}, pullStart.Add(500*time.Millisecond))
+	if at.Phase() != AutoPullPending {
+		t.Fatalf("expected AutoPullPending at 0.5s, got %s", at.Phase())
+	}
+	at.OnSample(PullSample{PedalOut: 100.0, RPM: 4000, MAF: 660}, pullStart.Add(1000*time.Millisecond))
+	if at.Phase() != AutoPullActive {
+		t.Fatalf("expected AutoPullActive at 1.0s WOT, got %s", at.Phase())
+	}
+	// Pull continues to 2.5s
+	at.OnSample(PullSample{PedalOut: 100.0, RPM: 5500, MAF: 660}, pullStart.Add(2500*time.Millisecond))
+
+	// Lift off -> AutoSettling (5s countdown)
+	liftTime := pullStart.Add(2700 * time.Millisecond)
+	if trig := at.OnSample(PullSample{PedalOut: 10.0, RPM: 5400, MAF: 200}, liftTime); trig != nil {
+		t.Fatal("should not trigger immediately at lift-off")
+	}
+	if at.Phase() != AutoSettling {
+		t.Fatalf("expected AutoSettling after lift-off, got %s", at.Phase())
+	}
+
+	// 3s into settle -> still settling (not triggered yet)
+	if trig := at.OnSample(PullSample{PedalOut: 5.0, RPM: 3000, MAF: 150}, liftTime.Add(3*time.Second)); trig != nil {
+		t.Fatal("should not trigger before 5s settle delay")
+	}
+
+	// Re-application of WOT during settle returns to AutoPullActive without triggering
+	if trig := at.OnSample(PullSample{PedalOut: 99.0, RPM: 3500, MAF: 660}, liftTime.Add(3500*time.Millisecond)); trig != nil {
+		t.Fatal("should not trigger when driver resumes WOT")
+	}
+	if at.Phase() != AutoPullActive {
+		t.Fatalf("expected AutoPullActive when WOT resumed during settle, got %s", at.Phase())
+	}
+
+	// Final lift-off -> 5s later triggers AutoTuneTrigger
+	finalLift := liftTime.Add(4 * time.Second)
+	at.OnSample(PullSample{PedalOut: 0.0, RPM: 4500, MAF: 150}, finalLift)
+	if trig := at.OnTick(finalLift.Add(4900 * time.Millisecond)); trig != nil {
+		t.Fatal("should not trigger at 4.9s")
+	}
+	trig := at.OnTick(finalLift.Add(5 * time.Second))
+	if trig == nil {
+		t.Fatal("expected AutoTuneTrigger after 5.0s settle delay")
+	}
+	if trig.Generation != gen || trig.TargetMgC != 660 || trig.Cycle != 1 {
+		t.Fatalf("unexpected trigger: %+v", trig)
+	}
+	if len(trig.Samples) < 5 {
+		t.Fatalf("expected buffered pull + tail samples, got %d", len(trig.Samples))
+	}
+	if at.Phase() != AutoUploading {
+		t.Fatalf("expected AutoUploading after trigger, got %s", at.Phase())
+	}
+
+	// 4. Advance through entire sequence [660 -> 780 -> 900 -> wrap to 660 (Cycle 2)]
+	idx, tgt, cycle, wrapped, ok := at.CompleteUpload(gen, true)
+	if !ok || idx != 1 || tgt != 780 || cycle != 1 || wrapped {
+		t.Fatalf("step 1->2 got idx=%d tgt=%.0f cycle=%d wrapped=%v ok=%v", idx, tgt, cycle, wrapped, ok)
+	}
+
+	// Simulate pull 2 (780) -> advance to 900
+	at.phase = AutoUploading
+	idx, tgt, cycle, wrapped, ok = at.CompleteUpload(gen, true)
+	if !ok || idx != 2 || tgt != 900 || cycle != 1 || wrapped {
+		t.Fatalf("step 2->3 got idx=%d tgt=%.0f cycle=%d wrapped=%v ok=%v", idx, tgt, cycle, wrapped, ok)
+	}
+
+	// Simulate pull 3 (900) -> wrap back to 660 (Cycle 2)
+	at.phase = AutoUploading
+	idx, tgt, cycle, wrapped, ok = at.CompleteUpload(gen, true)
+	if !ok || idx != 0 || tgt != 660 || cycle != 2 || !wrapped {
+		t.Fatalf("wrap step 3->1 got idx=%d tgt=%.0f cycle=%d wrapped=%v ok=%v", idx, tgt, cycle, wrapped, ok)
+	}
+
+	// 5. Stop invalidates in-flight generation
+	at.phase = AutoUploading
+	at.Stop()
+	if at.Active() || at.Phase() != AutoIdle {
+		t.Fatalf("expected AutoIdle after Stop, got %s", at.Phase())
+	}
+	if _, _, _, _, ok := at.CompleteUpload(gen, true); ok {
+		t.Fatal("expected CompleteUpload to reject stale generation after Stop")
 	}
 }

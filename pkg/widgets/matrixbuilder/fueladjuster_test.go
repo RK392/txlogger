@@ -621,3 +621,81 @@ func TestFuelAdjusterStandalone_MultiLogBothCLAndOL(t *testing.T) {
 	}
 }
 
+func TestAdjustFuelInterpolatesOpenLoopTargetLambda(t *testing.T) {
+	xAxis := []float64{1050, 1400}
+	yAxis := []float64{3920}
+	mask := []bool{false, false}
+	curFuel := []float64{1.20, 1.20}
+	tgtLam := []float64{0.790, 0.770}
+	interpTgt := 0.790 + ((1280.0-1050.0)/(1400.0-1050.0))*(0.770-0.790)
+
+	makeOL := func(lam float64) LogFileData {
+		n := 10
+		times := make([]float64, n)
+		maf := make([]float64, n)
+		rpm := make([]float64, n)
+		tEng := make([]float64, n)
+		tAir := make([]float64, n)
+		ext := make([]float64, n)
+		for i := 0; i < n; i++ {
+			times[i] = float64(i) * 0.1
+			maf[i] = 1280
+			rpm[i] = 3920
+			tEng[i] = 85
+			tAir[i] = 28
+			ext[i] = lam
+		}
+		return LogFileData{
+			Name: "ol_interp.csv", Times: times, N: n,
+			Series: map[string][]float64{
+				"MAF.m_AirInlet":      maf,
+				"ActualIn.n_Engine":   rpm,
+				"ActualIn.T_Engine":   tEng,
+				"ActualIn.T_AirInlet": tAir,
+				"Lambda.External":     ext,
+			},
+		}
+	}
+
+	cfg := DefaultTuningSettings()
+	cfg.EnableWidebandLagShift = false
+	cfg.MinValidSamplesOL = 5
+
+	// On-target at 1280 mg/c -> ratio == 1.000 -> delta == 0.00
+	prepOK := PreprocessAndBinFuelDataWithTarget([]LogFileData{makeOL(interpTgt)}, "Lambda.External", xAxis, yAxis, mask, 100, 100, cfg, nil, tgtLam)
+	if math.Abs(prepOK.CorrectionRatios[1]-1.0) > 1e-6 {
+		t.Fatalf("on-target CorrectionRatios[1] = %.6f, want 1.000000", prepOK.CorrectionRatios[1])
+	}
+	resOK := CalculateFuelAdjustment(FuelAdjustmentConfig{
+		ZSeries:      "Lambda.External",
+		OLIsRatio:    true,
+		LearnedZ:     prepOK.CorrectionRatios,
+		Counts:       prepOK.ValidCounts,
+		MinSamplesOL: 5,
+		CurrentFuel:  curFuel,
+		TargetLambda: tgtLam,
+		ClosedLoop:   mask,
+		Smoothing:    1.0,
+	})
+	if resOK.Difference[1] != 0 {
+		t.Errorf("on-target 1280 mg/c delta = %+.2f, want 0.00", resOK.Difference[1])
+	}
+
+	// +5% lean relative to interpolated target -> ratio == 1.05 -> 1.20 * 1.05 = 1.26
+	prepLean := PreprocessAndBinFuelDataWithTarget([]LogFileData{makeOL(interpTgt * 1.05)}, "Lambda.External", xAxis, yAxis, mask, 100, 100, cfg, nil, tgtLam)
+	resLean := CalculateFuelAdjustment(FuelAdjustmentConfig{
+		ZSeries:      "Lambda.External",
+		OLIsRatio:    true,
+		LearnedZ:     prepLean.CorrectionRatios,
+		Counts:       prepLean.ValidCounts,
+		MinSamplesOL: 5,
+		CurrentFuel:  curFuel,
+		TargetLambda: tgtLam,
+		ClosedLoop:   mask,
+		Smoothing:    1.0,
+	})
+	if resLean.NewFuel[1] != 1.26 {
+		t.Errorf("+5%% lean 1280 mg/c NewFuel[1] = %.2f, want 1.26", resLean.NewFuel[1])
+	}
+}
+

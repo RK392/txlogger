@@ -359,6 +359,7 @@ type FuelAdjustmentConfig struct {
 	LearnedZ              []float64 // MatrixBuilder learned values (same length as CurrentFuel)
 	Counts                []int     // MatrixBuilder sample counts per cell
 	UpdateBoth            bool      // When true, update CL cells from LearnedCL/CountsCL and OL cells from LearnedOL/CountsOL simultaneously
+	OLIsRatio             bool      // When true, open-loop LearnedOL/LearnedZ values are pre-computed per-sample Lambda / Lookup2D(TargetLambda) ratios
 	LearnedCL             []float64 // Closed-loop learned Lambda.LambdaInt (%) per cell when UpdateBoth is true
 	CountsCL              []int     // Closed-loop valid sample counts per cell when UpdateBoth is true
 	LearnedOL             []float64 // Open-loop learned wideband lambda per cell when UpdateBoth is true
@@ -533,16 +534,21 @@ func CalculateFuelAdjustment(cfg FuelAdjustmentConfig) FuelAdjustmentResult {
 			trim := learned
 			correctionRatio = 1.0 + (trim / 100.0)
 		} else if useOL {
-			// External is actual measured lambda (e.g. 0.85)
+			// External is either a pre-computed per-sample Lambda/TargetLambda ratio
+			// (when OLIsRatio is true) or actual measured lambda (e.g. 0.85).
 			if learned <= 0 {
 				res.SkippedCells++
 				continue
 			}
-			tgtLam := 1.00
-			if i < len(cfg.TargetLambda) && cfg.TargetLambda[i] > 0 {
-				tgtLam = cfg.TargetLambda[i]
+			if cfg.OLIsRatio {
+				correctionRatio = learned
+			} else {
+				tgtLam := 1.00
+				if i < len(cfg.TargetLambda) && cfg.TargetLambda[i] > 0 {
+					tgtLam = cfg.TargetLambda[i]
+				}
+				correctionRatio = learned / tgtLam
 			}
-			correctionRatio = learned / tgtLam
 		} else {
 			res.SkippedCells++
 			continue
@@ -1558,11 +1564,22 @@ func (fa *FuelAdjusterWidget) recalculate() {
 	mask := fa.getClosedLoopMask(regionSymbol, xData, yData)
 	fa.lastMask = mask
 
+	// Keep targetLambda sized to the active fuel map before preprocessing so
+	// open-loop samples can interpolate TargetLambda at each sample's (MAF, RPM).
+	if len(fa.targetLambda) != len(baseZ) {
+		if fa.targetMode == "Match Bin Target (1 / BFuelCal.Map)" {
+			fa.targetLambda = BinTargetLambda(baseZ, mask)
+		} else {
+			fa.resetAutoTarget(xData, yData, regionSymbol)
+		}
+	}
+
 	var learnedZ []float64
 	var counts []int
 	var learnedCL, learnedOL []float64
 	var countsCL, countsOL []int
 	updateBoth := false
+	olIsRatio := false
 	minSamplesCL := 1
 	minSamplesOL := 1
 
@@ -1576,17 +1593,18 @@ func (fa *FuelAdjusterWidget) recalculate() {
 		switch mode {
 		case sourceModeBoth:
 			updateBoth = true
+			olIsRatio = true
 			hasCL := logFilesHaveSeries(fa.logFiles, "Lambda.LambdaInt")
 			hasOL := logFilesHaveSeries(fa.logFiles, wbSeries)
 
 			prepCL := PreprocessAndBinFuelData(fa.logFiles, "Lambda.LambdaInt", xData, yData, mask, xTol, yTol, fa.settings, inj)
-			prepOL := PreprocessAndBinFuelData(fa.logFiles, wbSeries, xData, yData, mask, xTol, yTol, fa.settings, inj)
+			prepOL := PreprocessAndBinFuelDataWithTarget(fa.logFiles, wbSeries, xData, yData, mask, xTol, yTol, fa.settings, inj, fa.targetLambda)
 			fa.preprocessedCL = prepCL
 			fa.preprocessedOL = prepOL
 			fa.preprocessed = prepOL
 			learnedCL = prepCL.Values
 			countsCL = prepCL.ValidCounts
-			learnedOL = prepOL.Values
+			learnedOL = prepOL.CorrectionRatios
 			countsOL = prepOL.ValidCounts
 
 			var rawSum, alSum float64
@@ -1638,11 +1656,12 @@ func (fa *FuelAdjusterWidget) recalculate() {
 				missingNotes = append(missingNotes, "Lambda.LambdaInt")
 			}
 		default:
-			prepOL := PreprocessAndBinFuelData(fa.logFiles, wbSeries, xData, yData, mask, xTol, yTol, fa.settings, inj)
+			olIsRatio = true
+			prepOL := PreprocessAndBinFuelDataWithTarget(fa.logFiles, wbSeries, xData, yData, mask, xTol, yTol, fa.settings, inj, fa.targetLambda)
 			fa.preprocessedCL = PreprocessedFuelGrid{}
 			fa.preprocessedOL = prepOL
 			fa.preprocessed = prepOL
-			learnedZ = prepOL.Values
+			learnedZ = prepOL.CorrectionRatios
 			counts = prepOL.ValidCounts
 
 			rej := prepOL.Rejections
@@ -1695,21 +1714,13 @@ func (fa *FuelAdjusterWidget) recalculate() {
 		counts = make([]int, len(baseZ))
 	}
 
-	// Keep targetLambda sized to the active fuel map
-	if len(fa.targetLambda) != len(baseZ) {
-		if fa.targetMode == "Match Bin Target (1 / BFuelCal.Map)" {
-			fa.targetLambda = BinTargetLambda(baseZ, mask)
-		} else {
-			fa.resetAutoTarget(xData, yData, regionSymbol)
-		}
-	}
-
 	cfg := FuelAdjustmentConfig{
 		ZSeries:               zSeries,
 		TargetSymbol:          fuelSymbol,
 		LearnedZ:              learnedZ,
 		Counts:                counts,
 		UpdateBoth:            updateBoth,
+		OLIsRatio:             olIsRatio,
 		LearnedCL:             learnedCL,
 		CountsCL:              countsCL,
 		LearnedOL:             learnedOL,

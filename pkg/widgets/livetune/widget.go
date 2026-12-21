@@ -38,23 +38,27 @@ type WidgetConfig struct {
 type Widget struct {
 	widget.BaseWidget
 
-	cfg     WidgetConfig
-	session *Session
-	clamp   *MaxAirClamp
-	gate    GearGateConfig
-	stepper *Stepper
+	cfg       WidgetConfig
+	session   *Session
+	clamp     *MaxAirClamp
+	gate      GearGateConfig
+	stepper   *Stepper
+	autoTuner *AutoTuner
 
 	// Live ebus capture state
-	mu             sync.Mutex
-	capturing      bool
-	captureStart   time.Time
-	liveSample     PullSample
-	pullSamples    []PullSample
-	ebusCancels    []func()
-	prevOnTypedKey func(*fyne.KeyEvent)
-	consoleLines   []string
-	fuelProposal  FuelProposal
-	boostProposal BoostProposal
+	mu              sync.Mutex
+	capturing       bool
+	captureStart    time.Time
+	liveSample      PullSample
+	pullSamples     []PullSample
+	ebusCancels     []func()
+	autoStopCh      chan struct{}
+	prevOnTypedKey  func(*fyne.KeyEvent)
+	consoleLines    []string
+	fuelProposal    FuelProposal
+	boostProposal   BoostProposal
+	foldIFacEnabled bool
+	foldIFacFrac    float64
 
 	// UI widgets
 	stateLabel       *widget.Label
@@ -63,6 +67,11 @@ type Widget struct {
 	syncBadgeBg      *canvas.Rectangle
 	syncBadgeText    *canvas.Text
 	confirmGearCheck *widget.Check
+	autoBtn          *widget.Button
+	autoStatusLbl    *widget.Label
+	targetBigBg      *canvas.Rectangle
+	targetBigCaption *canvas.Text
+	targetBigText    *canvas.Text
 
 	colsEntry        *widget.Entry
 	activeColLabel   *widget.Label
@@ -85,11 +94,13 @@ type Widget struct {
 // NewWidget creates the Live Tune widget and subscribes to live ebus streams.
 func NewWidget(cfg WidgetConfig) *Widget {
 	w := &Widget{
-		cfg:     cfg,
-		session: cfg.Session,
-		clamp:   NewMaxAirClamp(cfg.Session),
-		gate:    LoadGearGateFromBin(cfg.Session.ShadowFW(), cfg.Settings),
-		stepper: NewStepper([]float64{660, 720, 780, 840, 900, 1050, 1400}),
+		cfg:          cfg,
+		session:      cfg.Session,
+		clamp:        NewMaxAirClamp(cfg.Session),
+		gate:         LoadGearGateFromBin(cfg.Session.ShadowFW(), cfg.Settings),
+		stepper:      NewStepper([]float64{660, 720, 780, 840, 900, 1050, 1400}),
+		autoTuner:    NewAutoTuner(DefaultAutoTuneConfig()),
+		foldIFacFrac: 0.60,
 	}
 	w.liveSample.IgnOffset = 0
 	w.ExtendBaseWidget(w)
@@ -168,6 +179,7 @@ func (w *Widget) TypedKey(ev *fyne.KeyEvent) {
 // Close unsubscribes from ebus, restores the canvas key handler, and restores
 // BstKnkCal.MaxAirmassAu / BstKnkCal.MaxAirmass to SRAM if clamped during this session.
 func (w *Widget) Close() {
+	w.stopAutoTune("")
 	if w.cfg.ParentWindow != nil {
 		if c := w.cfg.ParentWindow.Canvas(); c != nil {
 			c.SetOnTypedKey(w.prevOnTypedKey)
@@ -260,6 +272,7 @@ func (w *Widget) wireStepperHooks() {
 		}
 	}
 	w.stepper.OnEscapeDisarm = func() (error, bool) {
+		w.stopAutoTune("Stopped Auto-Tune on [Esc]")
 		w.mu.Lock()
 		w.capturing = false
 		w.mu.Unlock()
@@ -360,13 +373,12 @@ func (w *Widget) computeProposals(samples []PullSample, targetMgC float64) {
 			yAxis = sy.Float64s()
 		}
 		curReg := sym.Float64s()
-		foldFrac := 0.60
-		useFold := false
-		if w.foldIFacSlider != nil {
-			foldFrac = w.foldIFacSlider.Value / 100.0
-		}
-		if w.foldIFacCheck != nil {
-			useFold = w.foldIFacCheck.Checked
+		w.mu.Lock()
+		foldFrac := w.foldIFacFrac
+		useFold := w.foldIFacEnabled
+		w.mu.Unlock()
+		if foldFrac <= 0 {
+			foldFrac = 0.60
 		}
 		w.boostProposal = ComputeLiveBoostProposal(
 			samples, targetMgC, xAxis, yAxis, curReg,
@@ -396,6 +408,7 @@ func (w *Widget) buildUI() {
 	})
 
 	revertBtn := widget.NewButtonWithIcon("Revert All to Flash", theme.HistoryIcon(), func() {
+		w.stopAutoTune("Stopped Auto-Tune for Revert All to Flash")
 		w.refreshWriter()
 		if err := w.session.RevertAllToFlash(); err != nil {
 			w.appendConsole("Revert error: " + err.Error())
@@ -478,14 +491,39 @@ func (w *Widget) buildUI() {
 		w.focusSelf()
 	})
 
-	clampPanel := container.NewVBox(
+	w.autoBtn = widget.NewButtonWithIcon("Start Auto-Tune", theme.MediaPlayIcon(), func() {
+		w.toggleAutoTune()
+		w.focusSelf()
+	})
+	w.autoBtn.Importance = widget.HighImportance
+	w.autoStatusLbl = widget.NewLabelWithStyle("Auto-Tune: OFF", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
+
+	// Large-font current target MaxAirmass readout for quick glances on the road.
+	w.targetBigBg = canvas.NewRectangle(color.RGBA{0x1E, 0x26, 0x33, 0xFF})
+	w.targetBigBg.CornerRadius = 6
+	w.targetBigCaption = canvas.NewText("TARGET MAX AIRMASS", color.RGBA{0xA8, 0xB8, 0xCC, 0xFF})
+	w.targetBigCaption.TextSize = 11
+	w.targetBigCaption.TextStyle = fyne.TextStyle{Bold: true}
+	w.targetBigCaption.Alignment = fyne.TextAlignCenter
+	w.targetBigText = canvas.NewText("660 mg/c", color.White)
+	w.targetBigText.TextSize = 32
+	w.targetBigText.TextStyle = fyne.TextStyle{Bold: true}
+	w.targetBigText.Alignment = fyne.TextAlignCenter
+	targetBigBadge := container.NewStack(
+		w.targetBigBg,
+		container.NewPadded(container.NewVBox(w.targetBigCaption, w.targetBigText)),
+	)
+
+	clampLeft := container.NewVBox(
 		widget.NewLabelWithStyle("Airmass Ceiling Clamp (BstKnkCal.MaxAirmassAu)", fyne.TextAlignLeading, fyne.TextStyle{Bold: true}),
 		container.NewBorder(nil, nil, widget.NewLabel("Targets (mg/c):"),
 			container.NewHBox(applyColsBtn, fromFuelAxisBtn, fromBoostAxisBtn),
 			w.colsEntry,
 		),
 		container.NewHBox(w.activeColLabel, clampNowBtn, restoreMaxAirBtn),
+		container.NewBorder(nil, nil, w.autoBtn, nil, w.autoStatusLbl),
 	)
+	clampPanel := container.NewBorder(nil, nil, nil, targetBigBadge, clampLeft)
 
 	// Keyboard-driven Stepper controls (every button displays its exact key hint)
 	btnEnter := widget.NewButton("[Enter] Confirm / Upload", func() { w.dispatchKey(KeyEnter) })
@@ -539,12 +577,19 @@ func (w *Widget) buildUI() {
 		}
 		w.refreshUI()
 	})
-	w.foldIFacCheck = widget.NewCheck("Fold Steady BoostProt.IFac Fraction into RegMap", nil)
+	w.foldIFacCheck = widget.NewCheck("Fold Steady BoostProt.IFac Fraction into RegMap", func(on bool) {
+		w.mu.Lock()
+		w.foldIFacEnabled = on
+		w.mu.Unlock()
+	})
 	w.foldIFacLabel = widget.NewLabel("60%")
 	w.foldIFacSlider = widget.NewSlider(50, 70)
 	w.foldIFacSlider.Step = 5
 	w.foldIFacSlider.SetValue(60)
 	w.foldIFacSlider.OnChanged = func(v float64) {
+		w.mu.Lock()
+		w.foldIFacFrac = v / 100.0
+		w.mu.Unlock()
 		w.foldIFacLabel.SetText(fmt.Sprintf("%d%%", int(v)))
 	}
 
@@ -648,8 +693,46 @@ func (w *Widget) refreshUI() {
 		return
 	}
 	w.stateLabel.SetText(fmt.Sprintf("State: %s | Mode: %s", w.stepper.State, w.stepper.Mode))
+	curTarget := w.stepper.CurrentTargetMgC()
 	w.activeColLabel.SetText(fmt.Sprintf("Target: %.0f mg/c (%d/%d)",
-		w.stepper.CurrentTargetMgC(), w.stepper.ColIdx+1, max(len(w.stepper.Columns), 1)))
+		curTarget, w.stepper.ColIdx+1, max(len(w.stepper.Columns), 1)))
+	if w.autoBtn != nil && w.autoStatusLbl != nil {
+		w.mu.Lock()
+		active := w.autoTuner != nil && w.autoTuner.Active()
+		hasWarn := w.autoTuner != nil && w.autoTuner.Warning() != ""
+		statusTxt := "Auto-Tune: OFF"
+		if w.autoTuner != nil {
+			statusTxt = w.autoTuner.StatusText(time.Now())
+		}
+		w.mu.Unlock()
+		if active {
+			w.autoBtn.SetText("Stop Auto-Tune")
+			w.autoBtn.SetIcon(theme.MediaStopIcon())
+			w.autoBtn.Importance = widget.DangerImportance
+		} else {
+			w.autoBtn.SetText("Start Auto-Tune")
+			w.autoBtn.SetIcon(theme.MediaPlayIcon())
+			w.autoBtn.Importance = widget.HighImportance
+		}
+		w.autoBtn.Refresh()
+		w.autoStatusLbl.SetText(statusTxt)
+		if w.targetBigText != nil && w.targetBigBg != nil {
+			w.targetBigText.Text = fmt.Sprintf("%.0f mg/c", curTarget)
+			switch {
+			case active && hasWarn:
+				w.targetBigBg.FillColor = color.RGBA{0x8A, 0x4B, 0x00, 0xFF}
+				w.targetBigText.Color = color.RGBA{0xFF, 0xE0, 0x82, 0xFF}
+			case active:
+				w.targetBigBg.FillColor = color.RGBA{0x14, 0x52, 0x2D, 0xFF}
+				w.targetBigText.Color = color.RGBA{0x7F, 0xFF, 0xB2, 0xFF}
+			default:
+				w.targetBigBg.FillColor = color.RGBA{0x1E, 0x26, 0x33, 0xFF}
+				w.targetBigText.Color = color.White
+			}
+			w.targetBigBg.Refresh()
+			w.targetBigText.Refresh()
+		}
+	}
 
 	// Update sync badge
 	targetSym := "BFuelCal.Map"
@@ -687,6 +770,8 @@ func (w *Widget) refreshUI() {
 		gr := w.gate.EvaluateSample(SampleGateInput{
 			HasGearChannel:  ls.HasGear,
 			GearCode:        ls.GearCode,
+			HasPedal:        true,
+			PedalOut:        ls.PedalOut,
 			HasActiveAirDem: ls.HasActiveAirDem,
 			ActiveAirDem:    ls.ActiveAirDem,
 			HasIgnOffset:    !math.IsNaN(ls.IgnOffset),
@@ -728,11 +813,15 @@ func (w *Widget) refreshUI() {
 	}
 
 	bp := w.boostProposal
-	if bp.KnockBlocked {
-		w.boostSummaryLbl.SetText("BLOCKED: " + bp.KnockReason)
+	if bp.KnockDetected && bp.UpdatedCells == 0 {
+		w.boostSummaryLbl.SetText("⚠ " + bp.KnockWarning)
 	} else if bp.ValidSamples > 0 || bp.UpdatedCells > 0 {
-		w.boostSummaryLbl.SetText(fmt.Sprintf("Valid on-target samples: %d | Updated cells: %d | Peak Overshoot: %+.0f mg/c | Spool Error: %.0f mg/c",
-			bp.ValidSamples, bp.UpdatedCells, bp.PeakOvershoot, bp.SpoolErrorMgC))
+		summary := fmt.Sprintf("Valid on-target samples: %d | Updated cells: %d | Peak Overshoot: %+.0f mg/c | Spool Error: %.0f mg/c",
+			bp.ValidSamples, bp.UpdatedCells, bp.PeakOvershoot, bp.SpoolErrorMgC)
+		if bp.KnockWarning != "" {
+			summary += " | ⚠ " + bp.KnockWarning
+		}
+		w.boostSummaryLbl.SetText(summary)
 		var sb strings.Builder
 		for i, d := range bp.Deltas {
 			if math.Abs(d) > 1e-6 {
@@ -781,12 +870,232 @@ func (w *Widget) subscribeEbus() {
 	sub("ECMStat.ST_ActiveAirDem", func(v float64) { w.liveSample.ActiveAirDem = int(math.Round(v)); w.liveSample.HasActiveAirDem = true })
 
 	w.ebusCancels = append(w.ebusCancels, ebus.SubscribeFunc(ebus.TOPIC_FRAME, func(_ float64) {
+		var autoTrig *AutoTuneTrigger
 		w.mu.Lock()
 		if w.capturing {
 			snap := w.liveSample
 			snap.TimeSec = time.Since(w.captureStart).Seconds()
 			w.pullSamples = append(w.pullSamples, snap)
 		}
+		if w.autoTuner != nil && w.autoTuner.Active() {
+			autoTrig = w.autoTuner.OnSample(w.liveSample, time.Now())
+		}
 		w.mu.Unlock()
+		if autoTrig != nil {
+			go w.handleAutoTrigger(autoTrig)
+		}
 	}))
+}
+
+func (w *Widget) parseEntryColumns() []float64 {
+	if w.colsEntry != nil {
+		parts := strings.Split(w.colsEntry.Text, ",")
+		var cols []float64
+		for _, p := range parts {
+			if v, err := strconv.ParseFloat(strings.TrimSpace(p), 64); err == nil && v > 0 {
+				cols = append(cols, v)
+			}
+		}
+		if len(cols) > 0 {
+			return cols
+		}
+	}
+	return w.stepper.Columns
+}
+
+func (w *Widget) toggleAutoTune() {
+	w.mu.Lock()
+	active := w.autoTuner != nil && w.autoTuner.Active()
+	w.mu.Unlock()
+	if active {
+		w.stopAutoTune("Auto-Tune stopped by operator.")
+		w.refreshUI()
+		return
+	}
+	w.startAutoTune()
+}
+
+func (w *Widget) startAutoTune() {
+	cols := w.parseEntryColumns()
+	w.mu.Lock()
+	gen, firstTarget, sortedCols, err := w.autoTuner.Start(cols)
+	if err != nil {
+		w.mu.Unlock()
+		w.appendConsole("Auto-Tune start error: " + err.Error())
+		return
+	}
+	// Hold in AutoUploading while clamping initial smallest target to SRAM
+	// so no pull is triggered before the ceiling clamp is confirmed.
+	w.autoTuner.phase = AutoUploading
+	w.capturing = false
+	if w.autoStopCh != nil {
+		close(w.autoStopCh)
+	}
+	stopCh := make(chan struct{})
+	w.autoStopCh = stopCh
+	w.mu.Unlock()
+
+	w.stepper.Columns = sortedCols
+	w.stepper.ColIdx = 0
+	if w.colsEntry != nil {
+		parts := make([]string, len(sortedCols))
+		for i, v := range sortedCols {
+			parts[i] = strconv.FormatFloat(v, 'f', 0, 64)
+		}
+		w.colsEntry.SetText(strings.Join(parts, ", "))
+	}
+	w.appendConsole(fmt.Sprintf("AUTO-TUNE: Starting %s sequence (%d targets, smallest first: %.0f mg/c). Clamping MaxAirmass...",
+		w.stepper.Mode, len(sortedCols), firstTarget))
+	w.refreshUI()
+
+	go func() {
+		w.refreshWriter()
+		w.session.Arm()
+		if err := w.clamp.ClampMaxAirmass(firstTarget); err != nil {
+			w.stopAutoTune(fmt.Sprintf("AUTO-TUNE aborted: failed to clamp initial target %.0f mg/c: %v", firstTarget, err))
+			fyne.Do(w.refreshUI)
+			return
+		}
+		w.mu.Lock()
+		_, _, _, _, ok := w.autoTuner.CompleteUpload(gen, false)
+		w.mu.Unlock()
+		if !ok {
+			return
+		}
+		if playAutoTuneStartSound != nil {
+			playAutoTuneStartSound()
+		}
+		w.appendConsole(fmt.Sprintf("AUTO-TUNE armed at target 1/%d (%.0f mg/c). Monitoring Out.X_AccPedal > 98%% for >= 1.0s...",
+			len(sortedCols), firstTarget))
+		fyne.Do(w.refreshUI)
+		go w.runAutoTuneTicker(gen, stopCh)
+	}()
+}
+
+func (w *Widget) stopAutoTune(reason string) {
+	w.mu.Lock()
+	wasActive := w.autoTuner != nil && w.autoTuner.Active()
+	if w.autoTuner != nil {
+		w.autoTuner.Stop()
+	}
+	if w.autoStopCh != nil {
+		close(w.autoStopCh)
+		w.autoStopCh = nil
+	}
+	w.mu.Unlock()
+	if wasActive {
+		if playAutoTuneStopSound != nil {
+			playAutoTuneStopSound()
+		}
+		if reason != "" {
+			w.appendConsole(reason)
+		}
+	}
+}
+
+func (w *Widget) runAutoTuneTicker(gen uint64, stopCh <-chan struct{}) {
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stopCh:
+			return
+		case now := <-ticker.C:
+			w.mu.Lock()
+			if w.autoTuner == nil || !w.autoTuner.Active() || w.autoTuner.Generation() != gen {
+				w.mu.Unlock()
+				return
+			}
+			trig := w.autoTuner.OnTick(now)
+			status := w.autoTuner.StatusText(now)
+			w.mu.Unlock()
+			if trig != nil {
+				go w.handleAutoTrigger(trig)
+			}
+			if w.autoStatusLbl != nil {
+				fyne.Do(func() { w.autoStatusLbl.SetText(status) })
+			}
+		}
+	}
+}
+
+func (w *Widget) handleAutoTrigger(trig *AutoTuneTrigger) {
+	w.mu.Lock()
+	if w.autoTuner == nil || w.autoTuner.Generation() != trig.Generation {
+		w.mu.Unlock()
+		return
+	}
+	mode := w.stepper.Mode
+	w.mu.Unlock()
+
+	w.appendConsole(fmt.Sprintf("AUTO-TUNE [Cycle %d | %.0f mg/c]: Pull settled (%d samples). Computing %s adjustments...",
+		trig.Cycle, trig.TargetMgC, len(trig.Samples), mode))
+	w.computeProposals(trig.Samples, trig.TargetMgC)
+
+	var outcome AutoPullOutcome
+	if mode == ModeBoost {
+		outcome = DecideAutoBoostOutcome(w.boostProposal, trig.TargetMgC)
+	} else {
+		outcome = DecideAutoFuelOutcome(w.fuelProposal, trig.TargetMgC)
+	}
+
+	// Re-check generation before touching SRAM
+	w.mu.Lock()
+	stillActive := w.autoTuner != nil && w.autoTuner.Generation() == trig.Generation
+	_, nextTarget, _ := w.autoTuner.NextTargetPreview()
+	w.mu.Unlock()
+	if !stillActive {
+		return
+	}
+
+	if outcome.ShouldUpload {
+		w.refreshWriter()
+		w.session.Arm()
+		if err := w.session.UploadFloat64sWithBounds(outcome.SymbolName, outcome.ProposedVals); err != nil {
+			w.stopAutoTune(fmt.Sprintf("AUTO-TUNE STOPPED: SRAM upload of %s failed (UNSYNCED): %v", outcome.SymbolName, err))
+			fyne.Do(w.refreshUI)
+			return
+		}
+	}
+	if outcome.ConsoleMsg != "" {
+		w.appendConsole(outcome.ConsoleMsg)
+	}
+
+	// Hold current target column on knock or 0 valid gated samples (never stop/disarm on knock).
+	if !outcome.ShouldAdvance {
+		w.mu.Lock()
+		w.autoTuner.SetWarning(outcome.Warning)
+		_, _, _, _, _ = w.autoTuner.CompleteUpload(trig.Generation, false)
+		w.mu.Unlock()
+		fyne.Do(w.refreshUI)
+		return
+	}
+
+	// Pull completed knock-free: clamp MaxAirmass ceiling to the next target in the sequence.
+	w.refreshWriter()
+	w.session.Arm()
+	if err := w.clamp.ClampMaxAirmass(nextTarget); err != nil {
+		w.stopAutoTune(fmt.Sprintf("AUTO-TUNE STOPPED: failed to clamp next target %.0f mg/c: %v", nextTarget, err))
+		fyne.Do(w.refreshUI)
+		return
+	}
+
+	w.mu.Lock()
+	w.autoTuner.SetWarning("")
+	colIdx, target, cycle, didWrap, ok := w.autoTuner.CompleteUpload(trig.Generation, true)
+	w.mu.Unlock()
+	if !ok {
+		return
+	}
+	if didWrap {
+		w.appendConsole(fmt.Sprintf("AUTO-TUNE: Completed sequence — cycling back to start (Cycle %d, target 1: %.0f mg/c). Waiting for next WOT pull...",
+			cycle, target))
+	} else {
+		w.appendConsole(fmt.Sprintf("AUTO-TUNE: Clamped MaxAirmass to next target %d/%d (%.0f mg/c). Waiting for next WOT pull...",
+			colIdx+1, len(w.stepper.Columns), target))
+	}
+	fyne.Do(func() {
+		w.stepper.ColIdx = colIdx
+		w.refreshUI()
+	})
 }

@@ -241,6 +241,8 @@ type SampleGateInput struct {
 	HasGearChannel  bool
 	GearCode        int
 	PrevGearCode    int
+	HasPedal        bool
+	PedalOut        float64
 	HasActiveAirDem bool
 	ActiveAirDem    int
 	HasIgnOffset    bool
@@ -295,8 +297,9 @@ func (g GearGateConfig) EvaluateSample(in SampleGateInput) SampleGateResult {
 
 	gear := DecodeT7AutoGear(in.GearCode)
 
-	// Mid-pull lockup slip transition (11->7, 12->8, 13->9)
-	if IsSlipTransition(in.PrevGearCode, in.GearCode) {
+	// Mid-pull lockup slip transition (11->7, 12->8, 13->9) under active throttle
+	// (Out.X_AccPedal > 50%); ignore normal AW55-50 lockup release on lift-off/tail capture.
+	if IsSlipTransition(in.PrevGearCode, in.GearCode) && (!in.HasPedal || in.PedalOut > 50.0) {
 		return SampleGateResult{
 			Accepted:     false,
 			Decision:     GateWarnSlip,

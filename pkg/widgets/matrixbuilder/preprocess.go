@@ -418,13 +418,14 @@ type RejectionCounts struct {
 
 // PreprocessedFuelGrid holds gated, lag-aligned, binned cell statistics.
 type PreprocessedFuelGrid struct {
-	Values         []float64 // aggregated Z value per cell (Median or Mean)
-	ValidCounts    []int     // valid samples per cell
-	TotalCounts    []int     // total samples landing in cell before gating
-	RawLambda      []float64 // aggregated raw Lambda.External per cell (if available)
-	AlignedLambda  []float64 // aggregated aligned Lambda.External per cell (if available)
-	Rejections     RejectionCounts
-	MissingColumns []string
+	Values           []float64 // aggregated Z value per cell (Median or Mean)
+	CorrectionRatios []float64 // aggregated per-sample Lambda / Lookup2D(TargetLambda, MAF, RPM) ratio per OL cell
+	ValidCounts      []int     // valid samples per cell
+	TotalCounts      []int     // total samples landing in cell before gating
+	RawLambda        []float64 // aggregated raw Lambda.External per cell (if available)
+	AlignedLambda    []float64 // aggregated aligned Lambda.External per cell (if available)
+	Rejections       RejectionCounts
+	MissingColumns   []string
 }
 
 // PreprocessAndBinFuelData runs per-file chronological preprocessing (lag
@@ -439,14 +440,32 @@ func PreprocessAndBinFuelData(
 	cfg TuningSettings,
 	inj *InjectorModel,
 ) PreprocessedFuelGrid {
+	return PreprocessAndBinFuelDataWithTarget(files, zSeries, xAxis, yAxis, closedLoopMask, xTol, yTol, cfg, inj, nil)
+}
+
+// PreprocessAndBinFuelDataWithTarget is like PreprocessAndBinFuelData, and when
+// targetLambda is provided for an open-loop wideband series it computes each
+// sample's correction ratio against the bilinearly interpolated target lambda
+// at that sample's exact (MAF, RPM) before aggregating per cell.
+func PreprocessAndBinFuelDataWithTarget(
+	files []LogFileData,
+	zSeries string,
+	xAxis, yAxis []float64,
+	closedLoopMask []bool,
+	xTol, yTol float64,
+	cfg TuningSettings,
+	inj *InjectorModel,
+	targetLambda []float64,
+) PreprocessedFuelGrid {
 	cols, rows := len(xAxis), len(yAxis)
 	size := cols * rows
 	out := PreprocessedFuelGrid{
-		Values:        make([]float64, size),
-		ValidCounts:   make([]int, size),
-		TotalCounts:   make([]int, size),
-		RawLambda:     make([]float64, size),
-		AlignedLambda: make([]float64, size),
+		Values:           make([]float64, size),
+		CorrectionRatios: make([]float64, size),
+		ValidCounts:      make([]int, size),
+		TotalCounts:      make([]int, size),
+		RawLambda:        make([]float64, size),
+		AlignedLambda:    make([]float64, size),
 	}
 	if size == 0 || len(files) == 0 {
 		return out
@@ -454,8 +473,10 @@ func PreprocessAndBinFuelData(
 
 	isCLSeries := IsClosedLoopSeries(zSeries)
 	isOLSeries := IsOpenLoopSeries(zSeries)
+	useInterpTarget := isOLSeries && len(targetLambda) == size
 
 	cellVals := make([][]float64, size)
+	cellRatios := make([][]float64, size)
 	cellRawLam := make([][]float64, size)
 	cellAlLam := make([][]float64, size)
 
@@ -690,6 +711,11 @@ func PreprocessAndBinFuelData(
 			}
 
 			cellVals[idx] = append(cellVals[idx], zv)
+			if useInterpTarget && zv > 0 {
+				if tgtLam := Lookup2D(xAxis, yAxis, targetLambda, xv, yv); tgtLam > 0 {
+					cellRatios[idx] = append(cellRatios[idx], zv/tgtLam)
+				}
+			}
 			if len(lamExt) >= f.N && !math.IsNaN(lamExt[i]) {
 				cellRawLam[idx] = append(cellRawLam[idx], lamExt[i])
 			}
@@ -705,6 +731,9 @@ func PreprocessAndBinFuelData(
 		out.ValidCounts[i] = len(cellVals[i])
 		if len(cellVals[i]) > 0 {
 			out.Values[i] = aggregateFloat64(cellVals[i], useMean)
+		}
+		if len(cellRatios[i]) > 0 {
+			out.CorrectionRatios[i] = aggregateFloat64(cellRatios[i], useMean)
 		}
 		if len(cellRawLam[i]) > 0 {
 			out.RawLambda[i] = aggregateFloat64(cellRawLam[i], useMean)
