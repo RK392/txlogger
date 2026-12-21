@@ -30,11 +30,12 @@ type TuningSettings struct {
 	MaxLambdaExternal    float64 `json:"max_lambda_external"`
 
 	// Transient Rate-of-Change Gates
-	MaxDMAFdtOL float64 `json:"max_dmaf_dt_ol"`
-	MaxDMAFdtCL float64 `json:"max_dmaf_dt_cl"`
-	MaxDPdtOL   float64 `json:"max_dp_dt_ol"`
-	MaxDPdtCL   float64 `json:"max_dp_dt_cl"`
-	MaxDPedaldt float64 `json:"max_dpedal_dt"`
+	TransientWindowMS float64 `json:"transient_window_ms"`
+	MaxDMAFdtOL       float64 `json:"max_dmaf_dt_ol"`
+	MaxDMAFdtCL       float64 `json:"max_dmaf_dt_cl"`
+	MaxDPdtOL         float64 `json:"max_dp_dt_ol"`
+	MaxDPdtCL         float64 `json:"max_dp_dt_cl"`
+	MaxDPedaldt       float64 `json:"max_dpedal_dt"`
 
 	// Fuel-Cut & Knock-Enrichment Lockouts
 	FCutRecoveryLockoutSec float64 `json:"fcut_recovery_lockout_sec"`
@@ -51,7 +52,9 @@ type TuningSettings struct {
 
 	// Cell Aggregation & Safety Guardrails
 	AggregationMethod     string `json:"aggregation_method"` // "Median" or "Mean"
-	MinValidSamples       int    `json:"min_valid_samples"`
+	MinValidSamples       int    `json:"min_valid_samples,omitempty"`
+	MinValidSamplesCL     int    `json:"min_valid_samples_cl"`
+	MinValidSamplesOL     int    `json:"min_valid_samples_ol"`
 	ProtectHighRPMThermal bool   `json:"protect_high_rpm_thermal"`
 
 	// Live Tune Gear & Torque Gate Overrides
@@ -64,17 +67,18 @@ type TuningSettings struct {
 // DefaultTuningSettings returns the recommended default tuning settings.
 func DefaultTuningSettings() TuningSettings {
 	return TuningSettings{
-		MinTEngine:             80.0,
+		MinTEngine:             78.0,
 		EnableMaxTAirInletCL:   true,
 		MaxTAirInletCL:         35.0,
-		MaxTAirInletOL:         60.0,
+		MaxTAirInletOL:         45.0,
 		MinLambdaExternal:      0.65,
 		MaxLambdaExternal:      1.30,
-		MaxDMAFdtOL:            200.0,
+		TransientWindowMS:      200.0,
+		MaxDMAFdtOL:            250.0,
 		MaxDMAFdtCL:            150.0,
-		MaxDPdtOL:              0.25,
-		MaxDPdtCL:              0.15,
-		MaxDPedaldt:            30.0,
+		MaxDPdtOL:              0.35,
+		MaxDPdtCL:              0.35,
+		MaxDPedaldt:            15.0,
 		FCutRecoveryLockoutSec: 1.2,
 		ExcludeKnockRetardOL:   true,
 		KnockRetardThreshold:   -0.5,
@@ -86,6 +90,8 @@ func DefaultTuningSettings() TuningSettings {
 		MaxLagClampSec:         1.2,
 		AggregationMethod:      "Median",
 		MinValidSamples:        15,
+		MinValidSamplesCL:      15,
+		MinValidSamplesOL:      5,
 		ProtectHighRPMThermal:  true,
 		GearLockupMarginNm:     10.0,
 		FallbackMgCPerNm:       3.1,
@@ -125,6 +131,15 @@ func LoadTuningSettingsFrom(path string) TuningSettings {
 	}
 	if s.MinValidSamples < 1 {
 		s.MinValidSamples = 1
+	}
+	if s.MinValidSamplesCL < 1 {
+		s.MinValidSamplesCL = s.MinValidSamples
+	}
+	if s.MinValidSamplesOL < 1 {
+		s.MinValidSamplesOL = DefaultTuningSettings().MinValidSamplesOL
+	}
+	if s.TransientWindowMS < 0 {
+		s.TransientWindowMS = 0
 	}
 	return s
 }
@@ -200,6 +215,7 @@ func ShowTuningSettingsDialog(
 	maxLam := newFloatEntry(current.MaxLambdaExternal, 2)
 
 	// Transient Rate-of-Change Gates
+	transWindow := newFloatEntry(current.TransientWindowMS, 0)
 	maxDMAFOL := newFloatEntry(current.MaxDMAFdtOL, 1)
 	maxDMAFCL := newFloatEntry(current.MaxDMAFdtCL, 1)
 	maxDPOL := newFloatEntry(current.MaxDPdtOL, 2)
@@ -244,8 +260,10 @@ func ShowTuningSettingsDialog(
 	} else {
 		aggSelect.SetSelected("Median")
 	}
-	minSamples := widget.NewEntry()
-	minSamples.SetText(strconv.Itoa(current.MinValidSamples))
+	minSamplesCL := widget.NewEntry()
+	minSamplesCL.SetText(strconv.Itoa(current.MinValidSamplesCL))
+	minSamplesOL := widget.NewEntry()
+	minSamplesOL.SetText(strconv.Itoa(current.MinValidSamplesOL))
 	protectThermal := widget.NewCheck("Protect High-RPM Open-Loop Thermal Enrichment (360-600 mg/c, >4300 RPM)", nil)
 	protectThermal.SetChecked(current.ProtectHighRPMThermal)
 
@@ -256,6 +274,7 @@ func ShowTuningSettingsDialog(
 		maxIATOL.SetText(fmtFloat(s.MaxTAirInletOL, 1))
 		minLam.SetText(fmtFloat(s.MinLambdaExternal, 2))
 		maxLam.SetText(fmtFloat(s.MaxLambdaExternal, 2))
+		transWindow.SetText(fmtFloat(s.TransientWindowMS, 0))
 		maxDMAFOL.SetText(fmtFloat(s.MaxDMAFdtOL, 1))
 		maxDMAFCL.SetText(fmtFloat(s.MaxDMAFdtCL, 1))
 		maxDPOL.SetText(fmtFloat(s.MaxDPdtOL, 2))
@@ -271,7 +290,8 @@ func ShowTuningSettingsDialog(
 		kExhaust.SetText(fmtFloat(s.KExhaustGrams, 2))
 		maxLag.SetText(fmtFloat(s.MaxLagClampSec, 2))
 		aggSelect.SetSelected(s.AggregationMethod)
-		minSamples.SetText(strconv.Itoa(s.MinValidSamples))
+		minSamplesCL.SetText(strconv.Itoa(s.MinValidSamplesCL))
+		minSamplesOL.SetText(strconv.Itoa(s.MinValidSamplesOL))
 		protectThermal.SetChecked(s.ProtectHighRPMThermal)
 	}
 
@@ -281,6 +301,8 @@ func ShowTuningSettingsDialog(
 		if agg != "Mean" {
 			agg = "Median"
 		}
+		minCL := parseInt(minSamplesCL, def.MinValidSamplesCL)
+		minOL := parseInt(minSamplesOL, def.MinValidSamplesOL)
 		return TuningSettings{
 			MinTEngine:             parseFloat(minTEng, def.MinTEngine),
 			EnableMaxTAirInletCL:   enableMaxIATCL.Checked,
@@ -288,6 +310,7 @@ func ShowTuningSettingsDialog(
 			MaxTAirInletOL:         parseFloat(maxIATOL, def.MaxTAirInletOL),
 			MinLambdaExternal:      parseFloat(minLam, def.MinLambdaExternal),
 			MaxLambdaExternal:      parseFloat(maxLam, def.MaxLambdaExternal),
+			TransientWindowMS:      parseFloat(transWindow, def.TransientWindowMS),
 			MaxDMAFdtOL:            parseFloat(maxDMAFOL, def.MaxDMAFdtOL),
 			MaxDMAFdtCL:            parseFloat(maxDMAFCL, def.MaxDMAFdtCL),
 			MaxDPdtOL:              parseFloat(maxDPOL, def.MaxDPdtOL),
@@ -303,7 +326,9 @@ func ShowTuningSettingsDialog(
 			KExhaustGrams:          parseFloat(kExhaust, def.KExhaustGrams),
 			MaxLagClampSec:         parseFloat(maxLag, def.MaxLagClampSec),
 			AggregationMethod:      agg,
-			MinValidSamples:        parseInt(minSamples, def.MinValidSamples),
+			MinValidSamples:        minCL,
+			MinValidSamplesCL:      minCL,
+			MinValidSamplesOL:      minOL,
 			ProtectHighRPMThermal:  protectThermal.Checked,
 		}
 	}
@@ -322,6 +347,7 @@ func ShowTuningSettingsDialog(
 	)
 
 	transForm := widget.NewForm(
+		widget.NewFormItem("Transient Window (ms)", transWindow),
 		widget.NewFormItem("Max |dMAF/dt| OL (mg/c/s)", maxDMAFOL),
 		widget.NewFormItem("Max |dMAF/dt| CL (mg/c/s)", maxDMAFCL),
 		widget.NewFormItem("Max |dP/dt| OL (bar/s)", maxDPOL),
@@ -344,7 +370,8 @@ func ShowTuningSettingsDialog(
 
 	aggForm := widget.NewForm(
 		widget.NewFormItem("Aggregation Method", aggSelect),
-		widget.NewFormItem("Minimum Valid Samples per Cell (n_min)", minSamples),
+		widget.NewFormItem("Min Samples per Cell (Closed-Loop)", minSamplesCL),
+		widget.NewFormItem("Min Samples per Cell (Open-Loop)", minSamplesOL),
 	)
 
 	resetBtn := widget.NewButtonWithIcon("Reset to Defaults", theme.ViewRefreshIcon(), func() {

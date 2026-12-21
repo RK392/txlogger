@@ -100,7 +100,7 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 
 	dtRef := cfg.Model.DeadTime(vRef)
 	res.CurrentDTAtVRef = dtRef
-	afrStoich := EthanolStoichAFR(cfg.Model.EthanolPct)
+	afrStoich := cfg.Model.StoichAFR()
 
 	const (
 		minMAF = 115.0
@@ -142,6 +142,7 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 		tAir := firstSeries(f.Series, "ActualIn.T_AirInlet")
 		press := firstSeries(f.Series, "ActualIn.p_AirInlet", "In.p_AirInlet", "ECMStat.p_Diff")
 		fcut := firstSeries(f.Series, "FCut.CutStatus")
+		lamStatus := firstSeries(f.Series, "Lambda.Status")
 
 		if len(maf) < f.N || len(rpm) < f.N || len(tInj) < f.N || len(uBatt) < f.N {
 			continue
@@ -154,10 +155,16 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 		}
 
 		fcutLockUntil := math.Inf(-1)
+		windowSec := cfg.Settings.TransientWindowMS / 1000.0
+		lbIdx := 0
 		for i := 0; i < f.N; i++ {
 			t := times[i]
+			lbIdx = lookbackIndex(times, i, lbIdx, windowSec)
 			inFCut := false
 			if len(fcut) >= f.N && !math.IsNaN(fcut[i]) && fcut[i] != 0 {
+				inFCut = true
+			}
+			if len(lamStatus) >= f.N && !math.IsNaN(lamStatus[i]) && lamStatus[i] == 10 {
 				inFCut = true
 			}
 			if !math.IsNaN(tInj[i]) && tInj[i] <= 0 {
@@ -178,14 +185,14 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 				continue
 			}
 
-			// Steady |dP/dt| < 0.15 bar/s (using MaxDPdtCL)
-			if i > 0 && len(press) >= f.N && !math.IsNaN(press[i]) && !math.IsNaN(press[i-1]) {
-				dt := t - times[i-1]
+			// Steady |dP/dt| over configurable lookback window (using MaxDPdtCL)
+			if i > 0 && len(press) >= f.N && !math.IsNaN(press[i]) && !math.IsNaN(press[lbIdx]) {
+				dt := t - times[lbIdx]
 				maxDP := cfg.Settings.MaxDPdtCL
 				if maxDP <= 0 {
-					maxDP = 0.15
+					maxDP = 0.35
 				}
-				if dt > 0 && math.Abs(press[i]-press[i-1])/dt > maxDP {
+				if dt > 0 && math.Abs(press[i]-press[lbIdx])/dt > maxDP {
 					continue
 				}
 			}
@@ -576,6 +583,7 @@ func (w *InjectorAnalyzerWidget) Recalculate() {
 		files = w.mb.LogFiles()
 	}
 
+	afrE00, afrE85 := loadE85AFRCalibration(w.updater)
 	res := AnalyzeInjectors(InjectorAnalysisConfig{
 		Files: files,
 		Model: InjectorModel{
@@ -586,6 +594,8 @@ func (w *InjectorAnalyzerWidget) Recalculate() {
 			RpmYSP:        yData,
 			BFuelMap:      bfMap,
 			EthanolPct:    eth,
+			AFRE00:        afrE00,
+			AFRE85:        afrE85,
 		},
 		Settings:  settings,
 		VRef:      vRef,

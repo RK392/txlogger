@@ -269,7 +269,7 @@ func TestAnalyzeInjectorsRecoversExactICAndDT(t *testing.T) {
 	// with realistic battery voltage variation (13.0..14.2 V) and slight lambda variation
 	var times, maf, rpm, tInj, uBatt, lamExt, lamInt, tEng, tAir, fcut []float64
 	ts := 0.0
-	afrStoich := 14.70
+	afrStoich := EthanolStoichAFR(0)
 	for bin := 0; bin < 9; bin++ {
 		mVal := 135.0 + float64(bin)*50.0
 		for k := 0; k < 25; k++ {
@@ -347,5 +347,76 @@ func TestAnalyzeInjectorsRecoversExactICAndDT(t *testing.T) {
 		if math.Abs(b.ResidualAfterPc) > 0.5 {
 			t.Errorf("bin %d residual after = %.2f%%, want ~0%%", i, b.ResidualAfterPc)
 		}
+	}
+}
+
+// TestTransientLookbackWindow30HzJitter verifies that 200 ms lookback prevents
+// 30 Hz steady-WOT MAF pulsation jitter from falsely tripping the transient gate
+// while still rejecting a true transient ramp.
+func TestTransientLookbackWindow30HzJitter(t *testing.T) {
+	cfg := DefaultTuningSettings()
+	cfg.EnableWidebandLagShift = false
+	cfg.TransientWindowMS = 200.0
+	cfg.MaxDMAFdtOL = 250.0
+
+	const n = 40 // ~1.3s at 30 Hz
+	times := make([]float64, n)
+	maf := make([]float64, n)
+	rpm := make([]float64, n)
+	lam := make([]float64, n)
+	tEng := make([]float64, n)
+	tAir := make([]float64, n)
+
+	for i := 0; i < n; i++ {
+		times[i] = float64(i) / 30.0
+		// Alternating ±10 mg/c per 33ms tick = 600 mg/c/s single-tick,
+		// but ~0 mg/c/s over a 200ms lookback window.
+		jitter := 10.0
+		if i%2 == 1 {
+			jitter = -10.0
+		}
+		maf[i] = 800.0 + jitter
+		rpm[i] = 3000.0
+		lam[i] = 0.84
+		tEng[i] = 85.0
+		tAir[i] = 40.0 // valid under OL 45°C cap
+	}
+
+	files := []LogFileData{{
+		Name:  "jitter30hz.csv",
+		Times: times,
+		Series: map[string][]float64{
+			"MAF.m_AirInlet":      maf,
+			"ActualIn.n_Engine":   rpm,
+			"Lambda.External":     lam,
+			"ActualIn.T_Engine":   tEng,
+			"ActualIn.T_AirInlet": tAir,
+		},
+		N: n,
+	}}
+
+	grid := PreprocessAndBinFuelData(files, "Lambda.External", []float64{800}, []float64{3000}, []bool{false}, 100, 100, cfg, nil)
+	// After the first ~6 startup ticks (<200ms), all steady jitter rows should pass.
+	if grid.ValidCounts[0] < 30 {
+		t.Fatalf("ValidCounts[0] = %d (trans rejected=%d), want >= 30 with 200ms lookback",
+			grid.ValidCounts[0], grid.Rejections.TransRejected)
+	}
+}
+
+// TestExtractEthanolPctFromLogs verifies T7 tenths-of-a-percent scaling and median extraction.
+func TestExtractEthanolPctFromLogs(t *testing.T) {
+	files := []LogFileData{{
+		Name: "eth.csv",
+		Series: map[string][]float64{
+			"E85.X_EthanolActual": {67, 67, 68, math.NaN(), 66, 67},
+		},
+		N: 6,
+	}}
+	pct, ok := ExtractEthanolPctFromLogs(files)
+	if !ok || math.Abs(pct-6.7) > 1e-9 {
+		t.Fatalf("ExtractEthanolPctFromLogs = (%.2f, %v), want (6.7, true)", pct, ok)
+	}
+	if _, ok := ExtractEthanolPctFromLogs(nil); ok {
+		t.Fatal("expected ok=false when no logs have E85.X_EthanolActual")
 	}
 }

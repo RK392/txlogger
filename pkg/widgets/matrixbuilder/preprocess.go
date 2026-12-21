@@ -259,6 +259,17 @@ type InjectorModel struct {
 	RpmYSP        []float64 // RPM
 	BFuelMap      []float64 // VE factor (row-major: r*cols + c)
 	EthanolPct    float64
+	AFRE00        float64 // E85Cal.AFR_E00 / 100 (0 => DefaultAFRE00 = 14.65)
+	AFRE85        float64 // E85Cal.AFR_E85 / 100 (0 => DefaultAFRE85 = 9.84)
+}
+
+// StoichAFR returns the T7 stoichiometric AFR for this model's EthanolPct and
+// binary AFR_E00 / AFR_E85 calibration.
+func (m *InjectorModel) StoichAFR() float64 {
+	if m == nil {
+		return EthanolStoichAFR(0)
+	}
+	return EthanolStoichAFRWithCal(m.EthanolPct, m.AFRE00, m.AFRE85)
 }
 
 // Valid reports whether the model has all data needed to predict base PW.
@@ -281,10 +292,64 @@ func (m *InjectorModel) DeadTime(volts float64) float64 {
 // DT(V) + (MAF * BF / AFR_stoich) * 1000 * (60 / IC).
 func (m *InjectorModel) PredictedBasePW(mafMgC, rpm, volts float64) float64 {
 	bf := Lookup2D(m.AirXSP, m.RpmYSP, m.BFuelMap, mafMgC, rpm)
-	afrStoich := EthanolStoichAFR(m.EthanolPct)
+	afrStoich := m.StoichAFR()
 	dt := m.DeadTime(volts)
 	fuelUg := (mafMgC * bf / afrStoich) * 1000.0
 	return dt + fuelUg*(60.0/m.InjectorConst)
+}
+
+// ExtractEthanolPctFromLogs extracts the median ethanol percentage (0.0..85.0%)
+// from E85.X_EthanolActual across loaded logs. Trionic 7 logs E85.X_EthanolActual
+// in tenths of a percent (0..850, e.g. 67 => 6.7%).
+func ExtractEthanolPctFromLogs(files []LogFileData) (float64, bool) {
+	var vals []float64
+	for _, f := range files {
+		eth := firstSeries(f.Series, "E85.X_EthanolActual")
+		if len(eth) == 0 {
+			continue
+		}
+		for _, raw := range eth {
+			if math.IsNaN(raw) || math.IsInf(raw, 0) || raw < 0 {
+				continue
+			}
+			pct := raw / 10.0
+			if pct < 0 {
+				pct = 0
+			} else if pct > 85.0 {
+				pct = 85.0
+			}
+			vals = append(vals, pct)
+		}
+	}
+	if len(vals) == 0 {
+		return 0, false
+	}
+	med := medianFloat64(vals)
+	return math.Round(med*10) / 10, true
+}
+
+// lookbackIndex returns the nearest earlier index j < i with
+// times[i] - times[j] >= windowSec, advancing from prev in O(1) amortized time.
+// At the start of a log where times[i] - times[0] < windowSec, it falls back
+// cleanly to index 0. When windowSec <= 0 it returns i-1.
+func lookbackIndex(times []float64, i, prev int, windowSec float64) int {
+	if i <= 0 {
+		return 0
+	}
+	if windowSec <= 0 {
+		return i - 1
+	}
+	j := prev
+	if j < 0 {
+		j = 0
+	}
+	if j >= i {
+		j = i - 1
+	}
+	for j+1 < i && (times[i]-times[j+1]) >= windowSec {
+		j++
+	}
+	return j
 }
 
 // Lookup2D performs clamped bilinear interpolation on a row-major 2D map.
@@ -413,8 +478,9 @@ func PreprocessAndBinFuelData(
 		tEng := firstSeries(f.Series, "ActualIn.T_Engine")
 		tAir := firstSeries(f.Series, "ActualIn.T_AirInlet")
 		press := firstSeries(f.Series, "ActualIn.p_AirInlet", "In.p_AirInlet", "ECMStat.p_Diff")
-		pedal := firstSeries(f.Series, "In.X_AccPedal", "Out.X_AccPedal")
+		pedal := firstSeries(f.Series, "Out.X_AccPedal", "In.X_AccPedal")
 		fcut := firstSeries(f.Series, "FCut.CutStatus")
+		lamStatus := firstSeries(f.Series, "Lambda.Status")
 		tInj := firstSeries(f.Series, "BFuelProt.t_InjActual")
 		ignOff := firstSeries(f.Series, "IgnProt.fi_Offset")
 		uBatt := firstSeries(f.Series, "ActualIn.U_Batt", "In.U_Battery")
@@ -453,12 +519,19 @@ func PreprocessAndBinFuelData(
 			prevKnk[k] = math.NaN()
 		}
 
+		windowSec := cfg.TransientWindowMS / 1000.0
+		lbIdx := 0
+
 		for i := 0; i < f.N; i++ {
 			t := times[i]
+			lbIdx = lookbackIndex(times, i, lbIdx, windowSec)
 
 			// Update FCut lockout state
 			inFCut := false
 			if len(fcut) >= f.N && !math.IsNaN(fcut[i]) && fcut[i] != 0 {
+				inFCut = true
+			}
+			if len(lamStatus) >= f.N && !math.IsNaN(lamStatus[i]) && lamStatus[i] == 10 {
 				inFCut = true
 			}
 			if len(tInj) >= f.N && !math.IsNaN(tInj[i]) && tInj[i] <= 0 {
@@ -549,9 +622,10 @@ func PreprocessAndBinFuelData(
 				}
 			}
 
-			// 4. Transient rate-of-change gates (per row using dt)
+			// 4. Transient rate-of-change gates (over configurable lookback window)
 			if i > 0 {
-				dt := t - times[i-1]
+				j := lbIdx
+				dt := t - times[j]
 				if dt > 0 {
 					maxDMAF := cfg.MaxDMAFdtOL
 					maxDP := cfg.MaxDPdtOL
@@ -559,18 +633,18 @@ func PreprocessAndBinFuelData(
 						maxDMAF = cfg.MaxDMAFdtCL
 						maxDP = cfg.MaxDPdtCL
 					}
-					if !math.IsNaN(maf[i-1]) && math.Abs(xv-maf[i-1])/dt > maxDMAF {
+					if !math.IsNaN(maf[j]) && math.Abs(xv-maf[j])/dt > maxDMAF {
 						out.Rejections.TransRejected++
 						continue
 					}
-					if len(press) >= f.N && !math.IsNaN(press[i]) && !math.IsNaN(press[i-1]) {
-						if math.Abs(press[i]-press[i-1])/dt > maxDP {
+					if len(press) >= f.N && !math.IsNaN(press[i]) && !math.IsNaN(press[j]) {
+						if math.Abs(press[i]-press[j])/dt > maxDP {
 							out.Rejections.TransRejected++
 							continue
 						}
 					}
-					if len(pedal) >= f.N && !math.IsNaN(pedal[i]) && !math.IsNaN(pedal[i-1]) {
-						if math.Abs(pedal[i]-pedal[i-1])/dt > cfg.MaxDPedaldt {
+					if len(pedal) >= f.N && !math.IsNaN(pedal[i]) && !math.IsNaN(pedal[j]) {
+						if math.Abs(pedal[i]-pedal[j])/dt > cfg.MaxDPedaldt {
 							out.Rejections.TransRejected++
 							continue
 						}
@@ -578,7 +652,7 @@ func PreprocessAndBinFuelData(
 				}
 			}
 
-			// 5. Open-loop knock retard, knock counter lockout, and base-PW deviation
+			// 5. Open-loop knock retard, knock counter lockout, and base-PW deviation (±%)
 			if !isCL {
 				if cfg.ExcludeKnockRetardOL && len(ignOff) >= f.N && !math.IsNaN(ignOff[i]) && ignOff[i] < cfg.KnockRetardThreshold {
 					out.Rejections.KnockRejected++
@@ -590,7 +664,7 @@ func PreprocessAndBinFuelData(
 				}
 				if inj.Valid() && cfg.MaxBasePWDeviationPct > 0 && len(tInj) >= f.N && !math.IsNaN(tInj[i]) && len(uBatt) >= f.N && !math.IsNaN(uBatt[i]) {
 					pred := inj.PredictedBasePW(xv, yv, uBatt[i])
-					if pred > 0 && tInj[i] > pred*(1.0+cfg.MaxBasePWDeviationPct/100.0) {
+					if pred > 0 && math.Abs(tInj[i]-pred)/pred > cfg.MaxBasePWDeviationPct/100.0 {
 						out.Rejections.BasePWRejected++
 						continue
 					}

@@ -66,16 +66,63 @@ var HardcodedBaseTargetAFR = []float64{
 	14.70, 14.70, 14.70, 14.70, 14.70, 14.70, 14.70, 14.70, 14.70, 14.70, 14.70, 13.20, 13.00, 12.80, 12.60, 12.40, 12.20, 12.00,
 }
 
-// EthanolStoichAFR returns the stoichiometric air-fuel ratio for a given ethanol percentage (0..85).
-// Pure petrol (E0) = 14.70, E85 = 9.76.
+// Default Trionic 7 stoichiometric AFR calibration values (E85Cal.AFR_E00 / 100 and E85Cal.AFR_E85 / 100).
+const (
+	DefaultAFRE00 = 14.65
+	DefaultAFRE85 = 9.84
+)
+
+// EthanolStoichAFR returns the Trionic 7 stoichiometric air-fuel ratio for a
+// given ethanol percentage (0..85) using default E0/E85 calibration values
+// (E0 = 14.65, E85 = 9.84).
 func EthanolStoichAFR(ethanolPct float64) float64 {
+	return EthanolStoichAFRWithCal(ethanolPct, DefaultAFRE00, DefaultAFRE85)
+}
+
+// EthanolStoichAFRWithCal calculates Trionic 7's exact stoichiometric AFR:
+// stoich_afr = afr_e00 - (ethanol_pct / 85.0) * (afr_e00 - afr_e85).
+func EthanolStoichAFRWithCal(ethanolPct, afrE00, afrE85 float64) float64 {
+	if afrE00 <= 0 {
+		afrE00 = DefaultAFRE00
+	}
+	if afrE85 <= 0 {
+		afrE85 = DefaultAFRE85
+	}
 	if ethanolPct < 0 {
 		ethanolPct = 0
 	}
 	if ethanolPct > 85 {
 		ethanolPct = 85
 	}
-	return 14.70 - (ethanolPct/85.0)*(14.70-9.76)
+	return afrE00 - (ethanolPct/85.0)*(afrE00-afrE85)
+}
+
+// loadE85AFRCalibration reads E85Cal.AFR_E00 and E85Cal.AFR_E85 from the loaded
+// binary when available, normalizing raw hundredths (e.g. 1465 -> 14.65) and
+// falling back to DefaultAFRE00 / DefaultAFRE85.
+func loadE85AFRCalibration(updater FuelUpdater) (afrE00, afrE85 float64) {
+	afrE00, afrE85 = DefaultAFRE00, DefaultAFRE85
+	acc, ok := updater.(SymbolAccessor)
+	if !ok || acc == nil {
+		return afrE00, afrE85
+	}
+	normalize := func(v float64) float64 {
+		if v > 100.0 {
+			return v / 100.0
+		}
+		return v
+	}
+	if vals, err := acc.GetSymbolFloat64s("E85Cal.AFR_E00"); err == nil && len(vals) > 0 && vals[0] > 0 {
+		if v := normalize(vals[0]); v >= 8.0 && v <= 20.0 {
+			afrE00 = v
+		}
+	}
+	if vals, err := acc.GetSymbolFloat64s("E85Cal.AFR_E85"); err == nil && len(vals) > 0 && vals[0] > 0 {
+		if v := normalize(vals[0]); v >= 6.0 && v <= 20.0 {
+			afrE85 = v
+		}
+	}
+	return afrE00, afrE85
 }
 
 // GetDefaultTargetAFR returns a copy of the hardcoded Target AFR map scaled for the given ethanol percentage (2 decimal points).
@@ -142,7 +189,9 @@ type FuelAdjustmentConfig struct {
 	TargetSymbol          string    // "BFuelCal.Map" or "BFuelCal.StartMap" (optional, defaults by EthanolPct)
 	LearnedZ              []float64 // MatrixBuilder learned values (same length as CurrentFuel)
 	Counts                []int     // MatrixBuilder sample counts per cell
-	MinSamples            int       // Minimum valid samples required per cell (default 1 when <= 0)
+	MinSamples            int       // Minimum valid samples fallback when MinSamplesCL/OL <= 0
+	MinSamplesCL          int       // Minimum valid samples required per closed-loop cell
+	MinSamplesOL          int       // Minimum valid samples required per open-loop cell
 	CurrentFuel           []float64 // Base fuel map values (BFuelCal.Map or BFuelCal.StartMap)
 	OtherFuel             []float64 // Complementary fuel map (StartMap when tuning Map, or Map when tuning StartMap)
 	EthanolPct            float64   // Flex fuel ethanol percentage (0..85)
@@ -192,24 +241,39 @@ func CalculateFuelAdjustment(cfg FuelAdjustmentConfig) FuelAdjustmentResult {
 	isLambdaInt := IsClosedLoopSeries(cfg.ZSeries)
 	isExternal := IsOpenLoopSeries(cfg.ZSeries)
 
-	minSamples := cfg.MinSamples
-	if minSamples <= 0 {
-		minSamples = 1
+	minSamplesCL := cfg.MinSamplesCL
+	if minSamplesCL <= 0 {
+		minSamplesCL = cfg.MinSamples
+	}
+	if minSamplesCL <= 0 {
+		minSamplesCL = 1
+	}
+	minSamplesOL := cfg.MinSamplesOL
+	if minSamplesOL <= 0 {
+		minSamplesOL = cfg.MinSamples
+	}
+	if minSamplesOL <= 0 {
+		minSamplesOL = 1
 	}
 
 	var totalDelta float64
 	first := true
 
 	for i := 0; i < n; i++ {
-		// Only cells meeting the minimum valid sample threshold can be updated
-		if i >= len(cfg.Counts) || cfg.Counts[i] < minSamples {
-			res.SkippedCells++
-			continue
-		}
-
 		isClosed := false
 		if i < len(cfg.ClosedLoop) {
 			isClosed = cfg.ClosedLoop[i]
+		}
+
+		reqSamples := minSamplesOL
+		if isClosed {
+			reqSamples = minSamplesCL
+		}
+
+		// Only cells meeting the minimum valid sample threshold can be updated
+		if i >= len(cfg.Counts) || cfg.Counts[i] < reqSamples {
+			res.SkippedCells++
+			continue
 		}
 
 		// Core rule:
@@ -396,10 +460,15 @@ type FuelAdjusterWidget struct {
 	mb      *MatrixBuilder
 	updater FuelUpdater
 
-	ethanolPct    float64
-	smoothing     float64
-	isLambda      bool   // false = Target AFR mode, true = Target Lambda mode
-	targetMapMode string // "Auto", "BFuelCal.Map", "BFuelCal.StartMap"
+	ethanolPct     float64
+	autoEthanolPct float64
+	hasAutoEthanol bool
+	ethanolManual  bool
+	afrE00         float64
+	afrE85         float64
+	smoothing      float64
+	isLambda       bool   // false = Target AFR mode, true = Target Lambda mode
+	targetMapMode  string // "Auto", "BFuelCal.Map", "BFuelCal.StartMap"
 
 	targetAFR    []float64 // base target AFR values (petrol 14.70 base)
 	targetLambda []float64 // normalized target lambda values
@@ -441,21 +510,48 @@ func NewFuelAdjusterWidget(mb *MatrixBuilder, updater FuelUpdater) *FuelAdjuster
 	if mb != nil {
 		settings = mb.TuningSettings()
 	}
+	afrE00, afrE85 := loadE85AFRCalibration(updater)
+	ethPct := 0.0
+	autoEth := 0.0
+	hasAuto := false
+	if mb != nil {
+		if pct, ok := ExtractEthanolPctFromLogs(mb.LogFiles()); ok {
+			ethPct = pct
+			autoEth = pct
+			hasAuto = true
+		}
+	}
 	fa := &FuelAdjusterWidget{
-		mb:            mb,
-		updater:       updater,
-		ethanolPct:    0,
-		smoothing:     0.50,
-		isLambda:      false,
-		targetMapMode: "Auto",
-		targetAFR:     GetDefaultTargetAFR(0),
-		targetLambda:  GetDefaultTargetLambda(),
-		settings:      settings,
+		mb:             mb,
+		updater:        updater,
+		ethanolPct:     ethPct,
+		autoEthanolPct: autoEth,
+		hasAutoEthanol: hasAuto,
+		afrE00:         afrE00,
+		afrE85:         afrE85,
+		smoothing:      0.50,
+		isLambda:       false,
+		targetMapMode:  "Auto",
+		targetAFR:      GetDefaultTargetAFR(0),
+		targetLambda:   GetDefaultTargetLambda(),
+		settings:       settings,
 	}
 	fa.ExtendBaseWidget(fa)
 	fa.buildUI()
 	fa.recalculate()
 	return fa
+}
+
+func (fa *FuelAdjusterWidget) stoichAFR() float64 {
+	return EthanolStoichAFRWithCal(fa.ethanolPct, fa.afrE00, fa.afrE85)
+}
+
+func (fa *FuelAdjusterWidget) formatEthanolLabel() string {
+	stoich := fa.stoichAFR()
+	if fa.hasAutoEthanol && !fa.ethanolManual {
+		return fmt.Sprintf("%.1f%% (Stoich: %.2f) (Auto from log: %.1f%%)", fa.ethanolPct, stoich, fa.autoEthanolPct)
+	}
+	return fmt.Sprintf("%.1f%% (Stoich: %.2f)", fa.ethanolPct, stoich)
 }
 
 func (fa *FuelAdjusterWidget) CreateRenderer() fyne.WidgetRenderer {
@@ -508,14 +604,14 @@ func (fa *FuelAdjusterWidget) buildUI() {
 	fa.targetMapLbl = widget.NewLabelWithStyle("Target: BFuelCal.Map", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
 	// Ethanol slider (0..85%) with 0.1% precision
-	fa.ethLabel = widget.NewLabel("0.0% (Stoich: 14.70)")
+	fa.ethLabel = widget.NewLabel(fa.formatEthanolLabel())
 	fa.ethSlider = widget.NewSlider(0, 85)
 	fa.ethSlider.Step = 0.1
 	fa.ethSlider.SetValue(fa.ethanolPct)
 	fa.ethSlider.OnChanged = func(val float64) {
 		fa.ethanolPct = math.Round(val*10) / 10
-		stoich := EthanolStoichAFR(fa.ethanolPct)
-		fa.ethLabel.SetText(fmt.Sprintf("%.1f%% (Stoich: %.2f)", fa.ethanolPct, stoich))
+		fa.ethanolManual = !(fa.hasAutoEthanol && math.Abs(fa.ethanolPct-fa.autoEthanolPct) < 0.05)
+		fa.ethLabel.SetText(fa.formatEthanolLabel())
 
 		fuelSymbol, _ := fa.targetMapNames()
 		fa.targetMapLbl.SetText("Target: " + fuelSymbol)
@@ -628,7 +724,7 @@ func (fa *FuelAdjusterWidget) buildUI() {
 		ColorblindMode: colors.ModeNormal,
 		OnUpdateCell: func(idx int, data []float64) {
 			if idx >= 0 && idx < len(fa.targetAFR) {
-				stoich := EthanolStoichAFR(fa.ethanolPct)
+				stoich := fa.stoichAFR()
 				val := data[idx]
 				if fa.isLambda {
 					fa.targetLambda[idx] = val
@@ -723,7 +819,7 @@ func (fa *FuelAdjusterWidget) updateTargetViewerDisplay() {
 	if fa.targetViewer == nil {
 		return
 	}
-	stoich := EthanolStoichAFR(fa.ethanolPct)
+	stoich := fa.stoichAFR()
 	ratio := stoich / 14.70
 	displayData := make([]float64, len(fa.targetAFR))
 	if fa.isLambda {
@@ -803,6 +899,8 @@ func (fa *FuelAdjusterWidget) loadInjectorModel(xData, yData, baseZ []float64) *
 		RpmYSP:        yData,
 		BFuelMap:      baseZ,
 		EthanolPct:    fa.ethanolPct,
+		AFRE00:        fa.afrE00,
+		AFRE85:        fa.afrE85,
 	}
 }
 
@@ -823,8 +921,8 @@ func (fa *FuelAdjusterWidget) onSelectCell(idx int) {
 		alStr = fmt.Sprintf("%.3f", p.AlignedLambda[idx])
 	}
 	fa.cellInfoLabel.SetText(fmt.Sprintf(
-		"Cell #%d | Valid n / Total n: %d / %d (n_min=%d) | Lambda Raw: %s vs Lag-Aligned: %s",
-		idx, p.ValidCounts[idx], p.TotalCounts[idx], fa.settings.MinValidSamples, rawStr, alStr,
+		"Cell #%d | Valid n / Total n: %d / %d (n_min CL=%d, OL=%d) | Lambda Raw: %s vs Lag-Aligned: %s",
+		idx, p.ValidCounts[idx], p.TotalCounts[idx], fa.settings.MinValidSamplesCL, fa.settings.MinValidSamplesOL, rawStr, alStr,
 	))
 }
 
@@ -862,7 +960,8 @@ func (fa *FuelAdjusterWidget) recalculate() {
 
 	learnedZ := fa.mb.zData
 	counts := fa.mb.counts
-	minSamples := 1
+	minSamplesCL := 1
+	minSamplesOL := 1
 
 	if files := fa.mb.LogFiles(); len(files) > 0 {
 		inj := fa.loadInjectorModel(xData, yData, baseZ)
@@ -880,7 +979,8 @@ func (fa *FuelAdjusterWidget) recalculate() {
 		fa.preprocessed = prep
 		learnedZ = prep.Values
 		counts = prep.ValidCounts
-		minSamples = fa.settings.MinValidSamples
+		minSamplesCL = fa.settings.MinValidSamplesCL
+		minSamplesOL = fa.settings.MinValidSamplesOL
 
 		rej := prep.Rejections
 		var rawSum, alSum float64
@@ -930,7 +1030,8 @@ func (fa *FuelAdjusterWidget) recalculate() {
 		TargetSymbol:          fuelSymbol,
 		LearnedZ:              learnedZ,
 		Counts:                counts,
-		MinSamples:            minSamples,
+		MinSamplesCL:          minSamplesCL,
+		MinSamplesOL:          minSamplesOL,
 		CurrentFuel:           baseZ,
 		OtherFuel:             otherZ,
 		EthanolPct:            fa.ethanolPct,

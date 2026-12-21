@@ -11,11 +11,12 @@ func TestEthanolStoichAFR(t *testing.T) {
 		eth  float64
 		want float64
 	}{
-		{-10, 14.70},
-		{0, 14.70},
-		{85, 9.76},
-		{100, 9.76},
-		{42.5, 12.23}, // halfway between 14.70 and 9.76
+		{-10, 14.65},
+		{0, 14.65},
+		{6.7, 14.27},
+		{85, 9.84},
+		{100, 9.84},
+		{42.5, 12.245}, // halfway between 14.65 and 9.84
 	}
 
 	for _, c := range cases {
@@ -31,20 +32,20 @@ func TestGetDefaultTargetAFR(t *testing.T) {
 	if len(e0) != 18*16 {
 		t.Fatalf("expected len 288, got %d", len(e0))
 	}
-	if e0[0] != 14.70 {
-		t.Errorf("e0[0] = %v, want 14.70", e0[0])
+	if e0[0] != 14.65 {
+		t.Errorf("e0[0] = %v, want 14.65", e0[0])
 	}
-	// Row 0 (700 rpm) at 1300 load (col 17) is 12.30
-	if e0[17] != 12.30 {
-		t.Errorf("e0[17] = %v, want 12.30", e0[17])
+	// Row 0 (700 rpm) at 1300 load (col 17): 12.30 * (14.65 / 14.70) = 12.26
+	if e0[17] != 12.26 {
+		t.Errorf("e0[17] = %v, want 12.26", e0[17])
 	}
-	// Row 15 (6200 rpm) at 1300 load (col 17) is 12.00
-	if e0[15*18+17] != 12.00 {
-		t.Errorf("e0[15*18+17] = %v, want 12.00", e0[15*18+17])
+	// Row 15 (6200 rpm) at 1300 load (col 17): 12.00 * (14.65 / 14.70) = 11.96
+	if e0[15*18+17] != 11.96 {
+		t.Errorf("e0[15*18+17] = %v, want 11.96", e0[15*18+17])
 	}
 
 	e85 := GetDefaultTargetAFR(85)
-	expectedStoich := 9.76 // 14.70 * (9.76 / 14.70) = 9.76
+	expectedStoich := 9.84
 	if math.Abs(e85[0]-expectedStoich) > 0.05 {
 		t.Errorf("e85[0] = %v, want ~%v", e85[0], expectedStoich)
 	}
