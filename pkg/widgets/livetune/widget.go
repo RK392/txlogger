@@ -663,6 +663,7 @@ func (w *Widget) subscribeEbus() {
 	sub("BoostProt.OffsetHighAlt", func(v float64) { w.liveSample.OffsetHighAlt = v })
 	sub("BoostProt.OffsetTemp", func(v float64) { w.liveSample.OffsetTemp = v })
 	sub("BoostProt.pwm_E85adj", func(v float64) { w.liveSample.PWME85Adj = v })
+	sub("BoostAdap.Adaption", func(v float64) { w.liveSample.BoostAdap = v })
 	sub("Out.X_AccPedal", func(v float64) { w.liveSample.PedalOut = v })
 	sub("ActualIn.p_AirInlet", func(v float64) { w.liveSample.PressBar = v })
 	sub("ActualIn.T_Engine", func(v float64) { w.liveSample.TEngine = v })

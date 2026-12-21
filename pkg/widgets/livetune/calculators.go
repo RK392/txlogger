@@ -17,14 +17,15 @@ type PullSample struct {
 	// Boost signals
 	MAFBoost      float64 // MAF.m_AirInletBoost
 	BoostSetValue float64 // Boost.SetValue
-	OutPWMBst     float64 // Out.PWM_BoostCntrl
-	RegConValue   float64 // BoostProt.RegConValue
-	PFac          float64 // BoostProt.PFac
-	IFac          float64 // BoostProt.IFac
-	DFac          float64 // BoostProt.DFac
-	OffsetHighAlt float64 // BoostProt.OffsetHighAlt
-	OffsetTemp    float64 // BoostProt.OffsetTemp
-	PWME85Adj     float64 // BoostProt.pwm_E85adj
+	OutPWMBst     float64 // Out.PWM_BoostCntrl (%, CF=0.1)
+	RegConValue   float64 // BoostProt.RegConValue (raw 0.1% PWM, CF=1)
+	PFac          float64 // BoostProt.PFac (raw 0.1% PWM, CF=1)
+	IFac          float64 // BoostProt.IFac (raw 0.1% PWM, CF=1)
+	DFac          float64 // BoostProt.DFac (raw 0.1% PWM, CF=1)
+	OffsetHighAlt float64 // BoostProt.OffsetHighAlt (raw 0.1% PWM, CF=1)
+	OffsetTemp    float64 // BoostProt.OffsetTemp (raw 0.1% PWM, CF=1)
+	PWME85Adj     float64 // BoostProt.pwm_E85adj (raw 0.1% PWM, CF=1)
+	BoostAdap     float64 // BoostAdap.Adaption (raw 0.1% PWM, CF=1)
 
 	// Pedal, pressure, temps, FCut
 	PedalOut  float64 // Out.X_AccPedal
@@ -330,9 +331,15 @@ func ComputeLiveBoostProposal(
 			if frac <= 0 {
 				frac = 0.60
 			}
-			targetPWM = curRegMap[idx] + frac*s.IFac
+			// BoostProt.IFac is logged in raw 0.1% PWM tenths (CF=1 in EU0D),
+			// whereas BoostCal.RegMap is in % PWM (CF=0.1).
+			targetPWM = curRegMap[idx] + frac*(s.IFac/10.0)
 		} else {
-			targetPWM = s.OutPWMBst - s.OffsetHighAlt - s.OffsetTemp - s.PWME85Adj
+			// In EU0DF25O (0x0001B774..0x0001B796), final PWM = RegConValue +
+			// pwm_E85adj + OffsetHighAlt + OffsetTemp + BoostAdap.Adaption + P + I + D,
+			// all summed in 0.1% PWM tenths; Out.PWM_BoostCntrl has CF=0.1 (%).
+			offsetsPct := (s.OffsetHighAlt + s.OffsetTemp + s.PWME85Adj + s.BoostAdap) / 10.0
+			targetPWM = s.OutPWMBst - offsetsPct
 		}
 		cellTargets[idx] = append(cellTargets[idx], targetPWM)
 		res.ValidSamples++

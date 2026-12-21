@@ -9,6 +9,7 @@ import (
 	"time"
 
 	symbol "github.com/roffe/ecusymbol"
+	"github.com/roffe/txlogger/pkg/widgets/matrixbuilder"
 )
 
 // fakeLiveFW is an in-memory T7 open-binary FirmwareFile with SRAM-backed maps.
@@ -419,5 +420,38 @@ func TestKeyboardStepperZeroAutoAdvance(t *testing.T) {
 	}
 	if uploadCalls != 2 {
 		t.Errorf("uploadCalls = %d, want 2", uploadCalls)
+	}
+}
+
+// TestBoostProposalEU0DScaling verifies that raw 0.1% PWM tenths in
+// BoostProt.OffsetHighAlt/OffsetTemp/pwm_E85adj/IFac and BoostAdap.Adaption
+// are converted to % PWM when combined with Out.PWM_BoostCntrl (%) and
+// BoostCal.RegMap (%).
+func TestBoostProposalEU0DScaling(t *testing.T) {
+	gate := DefaultGearGateConfig()
+	setLoadX := []float64{900}
+	rpmY := []float64{3500}
+	curReg := []float64{50.0} // 50.0% PWM
+
+	// Out.PWM_BoostCntrl = 55.0% (CF=0.1)
+	// Offsets in raw 0.1% tenths: HighAlt=10 (1.0%), Temp=20 (2.0%), E85=-10 (-1.0%), BoostAdap=10 (1.0%) -> sum = 3.0%
+	// Direct feedforward target = 55.0 - 3.0 = 52.0% (within ±3% step clamp of 50.0%)
+	// IFac = +40 raw tenths (+4.0% PWM); 60% fold = +2.4% -> 52.4%
+	samples := []PullSample{
+		{
+			TimeSec: 0.1, RPM: 3500, MAF: 900, MAFBoost: 905, BoostSetValue: 900,
+			OutPWMBst: 55.0, OffsetHighAlt: 10, OffsetTemp: 20, PWME85Adj: -10, BoostAdap: 10, IFac: 40,
+			PedalOut: 95, HasGear: true, GearCode: 11,
+		},
+	}
+
+	direct := ComputeLiveBoostProposal(samples, 900, setLoadX, rpmY, curReg, gate, matrixbuilder.DefaultTuningSettings(), 0.60, false, 3.0)
+	if math.Abs(direct.ProposedRegMap[0]-52.0) > 1e-6 {
+		t.Errorf("direct ProposedRegMap[0] = %.2f%%, want 52.00%%", direct.ProposedRegMap[0])
+	}
+
+	folded := ComputeLiveBoostProposal(samples, 900, setLoadX, rpmY, curReg, gate, matrixbuilder.DefaultTuningSettings(), 0.60, true, 3.0)
+	if math.Abs(folded.ProposedRegMap[0]-52.4) > 1e-6 {
+		t.Errorf("IFac-folded ProposedRegMap[0] = %.2f%%, want 52.40%%", folded.ProposedRegMap[0])
 	}
 }
