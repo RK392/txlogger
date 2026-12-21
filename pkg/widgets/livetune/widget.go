@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"image/color"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,32 +56,40 @@ type Widget struct {
 	autoStopCh      chan struct{}
 	prevOnTypedKey  func(*fyne.KeyEvent)
 	consoleLines    []string
-	fuelProposal    FuelProposal
-	boostProposal   BoostProposal
-	foldIFacEnabled bool
-	foldIFacFrac    float64
+	fuelProposal       FuelProposal
+	boostProposal      BoostProposal
+	foldIFacEnabled    bool
+	foldIFacFrac       float64
+	fuelTargetOverride string // "", "BFuelCal.Map", or "BFuelCal.StartMap"
+	pidXSP             []float64
+	pidYSP             []float64
 
 	// UI widgets
-	stateLabel       *widget.Label
-	gearPillBg       *canvas.Rectangle
-	gearPillText     *canvas.Text
-	syncBadgeBg      *canvas.Rectangle
-	syncBadgeText    *canvas.Text
-	confirmGearCheck *widget.Check
-	autoBtn          *widget.Button
-	autoStatusLbl    *widget.Label
-	targetBigBg      *canvas.Rectangle
-	targetBigCaption *canvas.Text
-	targetBigText    *canvas.Text
+	stateLabel        *widget.Label
+	gearPillBg        *canvas.Rectangle
+	gearPillText      *canvas.Text
+	syncBadgeBg       *canvas.Rectangle
+	syncBadgeText     *canvas.Text
+	confirmGearCheck  *widget.Check
+	autoBtn           *widget.Button
+	autoStatusLbl     *widget.Label
+	targetBigBg       *canvas.Rectangle
+	targetBigCaption  *canvas.Text
+	targetBigText     *canvas.Text
 
-	colsEntry        *widget.Entry
-	activeColLabel   *widget.Label
-	fuelStepEntry    *widget.Entry
-	boostStepEntry   *widget.Entry
-	freezeAdapCheck  *widget.Check
-	foldIFacCheck    *widget.Check
-	foldIFacSlider   *widget.Slider
-	foldIFacLabel    *widget.Label
+	colsEntry         *widget.Entry
+	activeColLabel    *widget.Label
+	fuelStepEntry     *widget.Entry
+	fuelTargetSelect  *widget.Select
+	fuelEthanolLbl    *widget.Label
+	boostStepEntry    *widget.Entry
+	freezeAdapCheck   *widget.Check
+	foldIFacCheck     *widget.Check
+	foldIFacSlider    *widget.Slider
+	foldIFacLabel     *widget.Label
+	pidRPMSelect      *widget.Select
+	pidLoadDiffSelect *widget.Select
+	pidTargetLbl      *widget.Label
 
 	fuelSummaryLbl   *widget.Label
 	fuelDiffLbl      *widget.Label
@@ -101,6 +110,16 @@ func NewWidget(cfg WidgetConfig) *Widget {
 		stepper:      NewStepper([]float64{660, 720, 780, 840, 900, 1050, 1400}),
 		autoTuner:    NewAutoTuner(DefaultAutoTuneConfig()),
 		foldIFacFrac: 0.60,
+		pidXSP:       []float64{-200, -100, -50, 0, 30, 100, 200},
+		pidYSP:       []float64{1000, 1600, 2000, 3000, 4000, 5000, 6000},
+	}
+	if fw := cfg.Session.ShadowFW(); fw != nil {
+		if sx := fw.GetByName("BoostCal.PIDXSP"); sx != nil && len(sx.Float64s()) > 0 {
+			w.pidXSP = sx.Float64s()
+		}
+		if sy := fw.GetByName("BoostCal.PIDYSP"); sy != nil && len(sy.Float64s()) > 0 {
+			w.pidYSP = sy.Float64s()
+		}
 	}
 	w.liveSample.IgnOffset = 0
 	w.ExtendBaseWidget(w)
@@ -251,10 +270,17 @@ func (w *Widget) wireStepperHooks() {
 			}
 			return w.session.UploadFloat64sWithBounds("BoostCal.RegMap", w.boostProposal.ProposedRegMap)
 		}
+		if w.fuelProposal.TargetBlocked {
+			return fmt.Errorf("blocked: %s", w.fuelProposal.TargetBlockReason)
+		}
 		if w.fuelProposal.KnockBlocked {
 			return fmt.Errorf("blocked: %s", w.fuelProposal.KnockReason)
 		}
-		return w.session.UploadFloat64sWithBounds("BFuelCal.Map", w.fuelProposal.ProposedMap)
+		fuelSym := w.fuelProposal.TargetSymbol
+		if fuelSym == "" {
+			fuelSym = "BFuelCal.Map"
+		}
+		return w.session.UploadFloat64sWithBounds(fuelSym, w.fuelProposal.ProposedMap)
 	}
 	w.stepper.OnNudgeReview = func(mode TuneMode, delta float64) {
 		if mode == ModeBoost {
@@ -322,46 +348,100 @@ func (w *Widget) promptRestoreMaxAirDialog() {
 	)
 }
 
+func (w *Widget) e85BlendBounds() (minFuel, maxFuel float64) {
+	minFuel, maxFuel = matrixbuilder.DefaultEthActMinFuel, matrixbuilder.DefaultEthActMaxFuel
+	fw := w.session.ShadowFW()
+	if fw == nil {
+		return minFuel, maxFuel
+	}
+	if s := fw.GetByName("E85Cal.X_EthActMinFuel"); s != nil && len(s.Float64s()) > 0 {
+		minFuel = s.Float64s()[0]
+	}
+	if s := fw.GetByName("E85Cal.X_EthActMaxFuel"); s != nil && len(s.Float64s()) > 0 {
+		maxFuel = s.Float64s()[0]
+	}
+	if maxFuel <= minFuel {
+		return matrixbuilder.DefaultEthActMinFuel, matrixbuilder.DefaultEthActMaxFuel
+	}
+	return minFuel, maxFuel
+}
+
+func (w *Widget) activeEthanolPct(samples []PullSample) float64 {
+	var vals []float64
+	for _, s := range samples {
+		if s.HasEthanol && !math.IsNaN(s.EthanolActual) && s.EthanolActual >= 0 {
+			pct := math.Min(math.Max(s.EthanolActual/10.0, 0), 85.0)
+			vals = append(vals, pct)
+		}
+	}
+	if len(vals) > 0 {
+		slices.Sort(vals)
+		return vals[len(vals)/2]
+	}
+	w.mu.Lock()
+	ls := w.liveSample
+	w.mu.Unlock()
+	if ls.HasEthanol && !math.IsNaN(ls.EthanolActual) && ls.EthanolActual >= 0 {
+		return math.Min(math.Max(ls.EthanolActual/10.0, 0), 85.0)
+	}
+	return 0.0
+}
+
+func (w *Widget) resolveFuelTarget(ethPct float64) FuelTargetSelection {
+	minFuel, maxFuel := w.e85BlendBounds()
+	w.mu.Lock()
+	override := w.fuelTargetOverride
+	w.mu.Unlock()
+	return SelectLiveFuelTarget(ethPct, minFuel, maxFuel, override)
+}
+
 func (w *Widget) computeProposals(samples []PullSample, targetMgC float64) {
 	fw := w.session.ShadowFW()
 	if fw == nil {
 		return
 	}
-	// Fuel proposal
-	if sym := fw.GetByName("BFuelCal.Map"); sym != nil {
-		xAxis := matrixbuilder.DefaultAirXSP
-		yAxis := matrixbuilder.DefaultRpmYSP
-		if sx := fw.GetByName("BFuelCal.AirXSP"); sx != nil && len(sx.Float64s()) > 0 {
-			xAxis = sx.Float64s()
+	// Fuel proposal (with EU0DF25O E85.X_BlendFuel target selection & MaxLoad blend)
+	ethPct := w.activeEthanolPct(samples)
+	sel := w.resolveFuelTarget(ethPct)
+	if sel.Blocked {
+		w.fuelProposal = FuelProposal{
+			BlendWeight:       sel.BlendWeight,
+			TargetBlocked:     true,
+			TargetBlockReason: sel.Warning,
+			LastGatePill:      GateHoldTorqueCap,
 		}
-		if sy := fw.GetByName("BFuelCal.RpmYSP"); sy != nil && len(sy.Float64s()) > 0 {
-			yAxis = sy.Float64s()
+	} else {
+		targetSymName := sel.SymbolName
+		sym := fw.GetByName(targetSymName)
+		if sym == nil {
+			targetSymName = "BFuelCal.Map"
+			sym = fw.GetByName(targetSymName)
 		}
-		curMap := sym.Float64s()
-		maxLoadPerRow := make([]float64, len(yAxis))
-		if ml := fw.GetByName("LambdaCal.MaxLoadNormTab"); ml != nil && len(ml.Float64s()) > 0 {
-			rpmLim := matrixbuilder.DefaultClosedLoopRpm
-			if sr := fw.GetByName("LambdaCal.RpmSp"); sr != nil && len(sr.Float64s()) == len(ml.Float64s()) {
-				rpmLim = sr.Float64s()
-			} else if sr := fw.GetByName("LambdaCal.n_EngYSP"); sr != nil && len(sr.Float64s()) == len(ml.Float64s()) {
-				rpmLim = sr.Float64s()
-			} else if len(yAxis) == len(ml.Float64s()) {
-				rpmLim = yAxis
+		if sym != nil {
+			xAxis := matrixbuilder.DefaultAirXSP
+			yAxis := matrixbuilder.DefaultRpmYSP
+			if sx := fw.GetByName("BFuelCal.AirXSP"); sx != nil && len(sx.Float64s()) > 0 {
+				xAxis = sx.Float64s()
 			}
-			mlVals := ml.Float64s()
-			for r, rpm := range yAxis {
-				maxLoadPerRow[r] = matrixbuilder.Lookup1D(rpmLim, mlVals, rpm)
+			if sy := fw.GetByName("BFuelCal.RpmYSP"); sy != nil && len(sy.Float64s()) > 0 {
+				yAxis = sy.Float64s()
 			}
-		} else {
-			for r, rpm := range yAxis {
-				maxLoadPerRow[r] = matrixbuilder.Lookup1D(matrixbuilder.DefaultClosedLoopRpm, matrixbuilder.DefaultClosedLoopMaxLoad, rpm)
+			curMap := sym.Float64s()
+			otherSymName := "BFuelCal.StartMap"
+			if targetSymName == "BFuelCal.StartMap" {
+				otherSymName = "BFuelCal.Map"
 			}
+			var otherMap []float64
+			if osym := fw.GetByName(otherSymName); osym != nil && len(osym.Float64s()) == len(curMap) {
+				otherMap = osym.Float64s()
+			}
+			maxLoadPerRow := BlendedLiveMaxLoad(fw, yAxis, ethPct)
+			tgtLam := matrixbuilder.AutoTargetLambdaForAxesWithMaxLoad(xAxis, yAxis, maxLoadPerRow)
+			w.fuelProposal = ComputeLiveFuelProposalForTarget(
+				samples, targetMgC, xAxis, yAxis, curMap, otherMap, tgtLam,
+				targetSymName, sel.BlendWeight, w.gate, w.cfg.Settings, w.session.MaxFuelStepPct,
+			)
 		}
-		tgtLam := matrixbuilder.AutoTargetLambdaForAxesWithMaxLoad(xAxis, yAxis, maxLoadPerRow)
-		w.fuelProposal = ComputeLiveFuelProposal(
-			samples, targetMgC, xAxis, yAxis, curMap, tgtLam,
-			w.gate, w.cfg.Settings, w.session.MaxFuelStepPct,
-		)
 	}
 	// Boost proposal
 	if sym := fw.GetByName("BoostCal.RegMap"); sym != nil {
@@ -384,6 +464,7 @@ func (w *Widget) computeProposals(samples []PullSample, targetMgC float64) {
 			samples, targetMgC, xAxis, yAxis, curReg,
 			w.gate, w.cfg.Settings, foldFrac, useFold, w.session.MaxBoostStepPWM,
 		)
+		w.boostProposal.HitPIDCells = ComputeHitPIDCells(samples, targetMgC, w.pidXSP, w.pidYSP, w.gate)
 	}
 }
 
@@ -545,12 +626,30 @@ func (w *Widget) buildUI() {
 			w.session.MaxFuelStepPct = v
 		}
 	}
+	w.fuelTargetSelect = widget.NewSelect([]string{"Auto (by E85%)", "BFuelCal.Map (Petrol)", "BFuelCal.StartMap (E85)"}, func(s string) {
+		w.mu.Lock()
+		switch s {
+		case "BFuelCal.Map (Petrol)":
+			w.fuelTargetOverride = "BFuelCal.Map"
+		case "BFuelCal.StartMap (E85)":
+			w.fuelTargetOverride = "BFuelCal.StartMap"
+		default:
+			w.fuelTargetOverride = ""
+		}
+		w.mu.Unlock()
+		w.refreshUI()
+	})
+	w.fuelTargetSelect.Selected = "Auto (by E85%)"
+	w.fuelEthanolLbl = widget.NewLabel("E85: 0.0% (w=0%) -> BFuelCal.Map")
 	w.fuelSummaryLbl = widget.NewLabel("Capture a pull ([Enter]) to compute RAM_BFuelCal.Map deltas.")
 	w.fuelDiffLbl = widget.NewLabel("")
 	w.fuelDiffLbl.TextStyle = fyne.TextStyle{Monospace: true}
 	fuelTab := container.NewBorder(
 		container.NewVBox(
-			container.NewBorder(nil, nil, widget.NewLabel("Max Step Clamp (±% per write, hard bounds 0.75–1.55):"), nil, w.fuelStepEntry),
+			container.NewGridWithColumns(2,
+				container.NewBorder(nil, nil, widget.NewLabel("Max Step Clamp (±%, 0.75–1.55):"), nil, w.fuelStepEntry),
+				container.NewBorder(nil, nil, widget.NewLabel("Fuel Target:"), w.fuelEthanolLbl, w.fuelTargetSelect),
+			),
 			w.fuelSummaryLbl,
 		),
 		nil, nil, nil,
@@ -593,23 +692,93 @@ func (w *Widget) buildUI() {
 		w.foldIFacLabel.SetText(fmt.Sprintf("%d%%", int(v)))
 	}
 
+	rpmOpts := make([]string, len(w.pidYSP))
+	defaultRPMIdx := 0
+	for i, r := range w.pidYSP {
+		rpmOpts[i] = fmt.Sprintf("%.0f", r)
+		if math.Abs(r-3000) < math.Abs(w.pidYSP[defaultRPMIdx]-3000) {
+			defaultRPMIdx = i
+		}
+	}
+	diffOpts := make([]string, len(w.pidXSP))
+	defaultDiffIdx := 0
+	for i, d := range w.pidXSP {
+		diffOpts[i] = fmt.Sprintf("%+.0f", d)
+		if math.Abs(d-30) < math.Abs(w.pidXSP[defaultDiffIdx]-30) {
+			defaultDiffIdx = i
+		}
+	}
+	w.pidRPMSelect = widget.NewSelect(rpmOpts, func(string) { w.refreshUI() })
+	if len(rpmOpts) > 0 {
+		w.pidRPMSelect.Selected = rpmOpts[defaultRPMIdx]
+	}
+	w.pidLoadDiffSelect = widget.NewSelect(diffOpts, func(string) { w.refreshUI() })
+	if len(diffOpts) > 0 {
+		w.pidLoadDiffSelect.Selected = diffOpts[defaultDiffIdx]
+	}
+	w.pidTargetLbl = widget.NewLabel("PID target: fallback cell")
+
+	selectedFallbackPIDCell := func() []PIDCellCoord {
+		if len(w.pidXSP) == 0 || len(w.pidYSP) == 0 {
+			return nil
+		}
+		r := defaultRPMIdx
+		if w.pidRPMSelect != nil {
+			if idx := w.pidRPMSelect.SelectedIndex(); idx >= 0 && idx < len(w.pidYSP) {
+				r = idx
+			}
+		}
+		c := defaultDiffIdx
+		if w.pidLoadDiffSelect != nil {
+			if idx := w.pidLoadDiffSelect.SelectedIndex(); idx >= 0 && idx < len(w.pidXSP) {
+				c = idx
+			}
+		}
+		return []PIDCellCoord{{
+			Row:      r,
+			Col:      c,
+			Idx:      r*len(w.pidXSP) + c,
+			RPM:      w.pidYSP[r],
+			LoadDiff: w.pidXSP[c],
+		}}
+	}
+
 	makePIDNudge := func(sym string, label string, delta float64) *widget.Button {
 		return widget.NewButton(label, func() {
 			w.refreshWriter()
 			w.session.Arm()
-			if err := NudgePIDMap(w.session, sym, 0, delta); err != nil {
+			cells := w.boostProposal.HitPIDCells
+			src := "last pull"
+			if len(cells) == 0 {
+				cells = selectedFallbackPIDCell()
+				src = "selected fallback"
+			}
+			nudged, err := NudgePIDMapCells(w.session, sym, cells, delta)
+			if err != nil {
 				w.appendConsole(fmt.Sprintf("PID nudge %s failed: %v", sym, err))
 			} else {
-				w.appendConsole(fmt.Sprintf("Nudged %s by %+.1f", sym, delta))
+				coords := make([]string, len(nudged))
+				for i, c := range nudged {
+					coords[i] = fmt.Sprintf("(%.0f RPM, %+.0f mg/c)", c.RPM, c.LoadDiff)
+				}
+				w.appendConsole(fmt.Sprintf("Nudged %s by %+.1f at %d cell(s) [%s]: %s",
+					sym, delta, len(nudged), src, strings.Join(coords, ", ")))
 			}
 			w.refreshUI()
 		})
 	}
-	pidBar := container.NewHBox(
-		widget.NewLabel("Manual PID Nudge:"),
-		makePIDNudge("BoostCal.PMap", "P -1", -1), makePIDNudge("BoostCal.PMap", "P +1", +1),
-		makePIDNudge("BoostCal.IMap", "I -1", -1), makePIDNudge("BoostCal.IMap", "I +1", +1),
-		makePIDNudge("BoostCal.DMap", "D -1", -1), makePIDNudge("BoostCal.DMap", "D +1", +1),
+	pidBar := container.NewVBox(
+		container.NewHBox(
+			widget.NewLabel("Manual PID Nudge:"),
+			makePIDNudge("BoostCal.PMap", "P -1", -1), makePIDNudge("BoostCal.PMap", "P +1", +1),
+			makePIDNudge("BoostCal.IMap", "I -1", -1), makePIDNudge("BoostCal.IMap", "I +1", +1),
+			makePIDNudge("BoostCal.DMap", "D -1", -1), makePIDNudge("BoostCal.DMap", "D +1", +1),
+		),
+		container.NewHBox(
+			widget.NewLabel("Fallback RPM:"), w.pidRPMSelect,
+			widget.NewLabel("LoadDiff (mg/c):"), w.pidLoadDiffSelect,
+			w.pidTargetLbl,
+		),
 	)
 
 	w.boostSummaryLbl = widget.NewLabel("Capture a pull ([Enter]) to compute RAM_BoostCal.RegMap deltas & overshoot.")
@@ -734,8 +903,27 @@ func (w *Widget) refreshUI() {
 		}
 	}
 
-	// Update sync badge
-	targetSym := "BFuelCal.Map"
+	// Update ethanol / fuel target readout and sync badge
+	ethPct := w.activeEthanolPct(nil)
+	fuelSel := w.resolveFuelTarget(ethPct)
+	if w.fuelEthanolLbl != nil {
+		if fuelSel.Blocked {
+			w.fuelEthanolLbl.SetText(fmt.Sprintf("⚠ E85: %.1f%% (w=%.0f%%) — Select Map", ethPct, fuelSel.BlendWeight*100))
+		} else {
+			w.fuelEthanolLbl.SetText(fmt.Sprintf("E85: %.1f%% (w=%.0f%%) -> %s", ethPct, fuelSel.BlendWeight*100, fuelSel.SymbolName))
+		}
+	}
+	if w.pidTargetLbl != nil {
+		if n := len(w.boostProposal.HitPIDCells); n > 0 {
+			w.pidTargetLbl.SetText(fmt.Sprintf("PID target: %d hit cell(s) from last pull", n))
+		} else if w.pidRPMSelect != nil && w.pidLoadDiffSelect != nil {
+			w.pidTargetLbl.SetText(fmt.Sprintf("PID target: fallback (%s RPM, %s mg/c)", w.pidRPMSelect.Selected, w.pidLoadDiffSelect.Selected))
+		}
+	}
+	targetSym := fuelSel.SymbolName
+	if targetSym == "" {
+		targetSym = "BFuelCal.Map"
+	}
 	if w.stepper.Mode == ModeBoost {
 		targetSym = "BoostCal.RegMap"
 	}
@@ -794,11 +982,18 @@ func (w *Widget) refreshUI() {
 
 	// Update Fuel & Boost diff summaries
 	fp := w.fuelProposal
-	if fp.KnockBlocked {
+	if fp.TargetBlocked {
+		w.fuelSummaryLbl.SetText("⚠ BLOCKED: " + fp.TargetBlockReason)
+		w.fuelDiffLbl.SetText("")
+	} else if fp.KnockBlocked {
 		w.fuelSummaryLbl.SetText("BLOCKED: " + fp.KnockReason)
 	} else if fp.ValidSamples > 0 || fp.UpdatedCells > 0 {
-		summary := fmt.Sprintf("Valid samples: %d | Updated cells: %d | Rejected (Gear: %d, Slip: %d, TrqLim: %d)",
-			fp.ValidSamples, fp.UpdatedCells, fp.RejectedGear, fp.RejectedSlip, fp.RejectedTrqLim)
+		symLabel := fp.TargetSymbol
+		if symLabel == "" {
+			symLabel = "BFuelCal.Map"
+		}
+		summary := fmt.Sprintf("[%s] Valid samples: %d | Updated cells: %d | Rejected (Gear: %d, Slip: %d, TrqLim: %d)",
+			symLabel, fp.ValidSamples, fp.UpdatedCells, fp.RejectedGear, fp.RejectedSlip, fp.RejectedTrqLim)
 		if fp.KnockWarning != "" {
 			summary += " | ⚠ " + fp.KnockWarning
 		}
@@ -853,6 +1048,7 @@ func (w *Widget) subscribeEbus() {
 	sub("BoostProt.OffsetTemp", func(v float64) { w.liveSample.OffsetTemp = v })
 	sub("BoostProt.pwm_E85adj", func(v float64) { w.liveSample.PWME85Adj = v })
 	sub("BoostAdap.Adaption", func(v float64) { w.liveSample.BoostAdap = v })
+	sub("BoostProt.NoiseReduction", func(v float64) { w.liveSample.NoiseReduction = v })
 	sub("Out.X_AccPedal", func(v float64) { w.liveSample.PedalOut = v })
 	sub("ActualIn.p_AirInlet", func(v float64) { w.liveSample.PressBar = v })
 	sub("ActualIn.T_Engine", func(v float64) { w.liveSample.TEngine = v })
@@ -861,6 +1057,7 @@ func (w *Widget) subscribeEbus() {
 	sub("In.v_Vehicle", func(v float64) { w.liveSample.VehicleSpeed = v; w.liveSample.HasVehicleSpeed = true })
 	sub("Lambda.LambdaInt", func(v float64) { w.liveSample.LambdaInt = v })
 	sub("Lambda.External", func(v float64) { w.liveSample.LambdaExternal = v })
+	sub("E85.X_EthanolActual", func(v float64) { w.liveSample.EthanolActual = v; w.liveSample.HasEthanol = true })
 	sub("IgnProt.fi_Offset", func(v float64) { w.liveSample.IgnOffset = v })
 	sub("KnkDetAdap.KnkCntCyl.Cyl1", func(v float64) { w.liveSample.KnkCntCyl[0] = v; w.liveSample.HasKnkCnt = true })
 	sub("KnkDetAdap.KnkCntCyl.Cyl2", func(v float64) { w.liveSample.KnkCntCyl[1] = v; w.liveSample.HasKnkCnt = true })

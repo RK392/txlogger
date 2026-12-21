@@ -426,3 +426,77 @@ func TestValidateUnmodifiedSnapshotPopulatesUnchanged(t *testing.T) {
 		}
 	}
 }
+
+// TestExportSnapshotIncludesFlashBackedAdapAndExcludesRuntimeRAM verifies that
+// flash-backed *Adap.* tables (symbol type bit 0x40, e.g. DisplAdap.AD_ScannerSP,
+// LamScannerTab1, ScannerSelect) are exported by ExportBinSnapshot and
+// AccessibleCalibrationSymbols, while runtime-only RAM symbols (len(Bytes()) == 0)
+// remain excluded.
+func TestExportSnapshotIncludesFlashBackedAdapAndExcludesRuntimeRAM(t *testing.T) {
+	fw := newFakeT7FW()
+
+	// Add flash-backed DisplAdap.* symbols matching EU0DF25O types (0x61 = 0x40|0x20|0x01, 0x64 = 0x40|0x20|0x04)
+	spSym := &symbol.Symbol{
+		Name: "DisplAdap.AD_ScannerSP", Address: 0x00F010C2,
+		Type: 0x61, Correctionfactor: 1.0,
+	}
+	spEnc := spSym.EncodeFloat64s([]float64{-11, 376, 506, 635, 764, 894, 1281})
+	spSym.Length = uint16(len(spEnc))
+	_ = spSym.SetData(spEnc)
+	fw.Add(spSym)
+
+	selSym := &symbol.Symbol{
+		Name: "DisplAdap.ScannerSelect", Address: 0x00F010C1,
+		Type: 0x64, Correctionfactor: 1.0,
+	}
+	selEnc := selSym.EncodeFloat64s([]float64{1})
+	selSym.Length = uint16(len(selEnc))
+	_ = selSym.SetData(selEnc)
+	fw.Add(selSym)
+
+	// Add runtime-only RAM variable (Length > 0, Bytes() == nil)
+	fw.Add(&symbol.Symbol{
+		Name: "IgnProt.fi_Offset", Address: 0x00F0E5CA, Length: 2,
+		Type: 0x21, Correctionfactor: 0.1,
+	})
+
+	accessible := AccessibleCalibrationSymbols(fw)
+	hasSP, hasSel, hasRAM := false, false, false
+	for _, name := range accessible {
+		switch name {
+		case "DisplAdap.AD_ScannerSP":
+			hasSP = true
+		case "DisplAdap.ScannerSelect":
+			hasSel = true
+		case "IgnProt.fi_Offset":
+			hasRAM = true
+		}
+	}
+	if !hasSP || !hasSel {
+		t.Fatalf("AccessibleCalibrationSymbols missing DisplAdap tables: hasSP=%v hasSel=%v", hasSP, hasSel)
+	}
+	if hasRAM {
+		t.Fatal("AccessibleCalibrationSymbols must exclude runtime-only RAM symbol IgnProt.fi_Offset")
+	}
+
+	snap, err := ExportBinSnapshot(symbol.ECU_T7, fw, "eu0d.bin", fw.Bytes(), FilterAllCalibration)
+	if err != nil {
+		t.Fatalf("ExportBinSnapshot(all): %v", err)
+	}
+	foundSP := false
+	for _, s := range snap.Symbols {
+		if s.Name == "IgnProt.fi_Offset" {
+			t.Fatal("ExportBinSnapshot must exclude runtime-only RAM symbol IgnProt.fi_Offset")
+		}
+		if s.Name == "DisplAdap.AD_ScannerSP" {
+			foundSP = true
+			vals, ok := s.Values.([]float64)
+			if !ok || len(vals) != 7 || vals[0] != -11 {
+				t.Fatalf("DisplAdap.AD_ScannerSP values = %#v, want [-11, 376, ...]", s.Values)
+			}
+		}
+	}
+	if !foundSP {
+		t.Fatal("ExportBinSnapshot(all) missing DisplAdap.AD_ScannerSP")
+	}
+}

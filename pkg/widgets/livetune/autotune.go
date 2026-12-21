@@ -356,9 +356,20 @@ type AutoPullOutcome struct {
 //     knock occurred, with a prominent non-blocking warning banner.
 //   - Advances to the next column only after a knock-free pull with valid samples.
 func DecideAutoFuelOutcome(fp FuelProposal, targetMgC float64) AutoPullOutcome {
+	symName := fp.TargetSymbol
+	if symName == "" {
+		symName = "BFuelCal.Map"
+	}
 	out := AutoPullOutcome{
-		SymbolName:   "BFuelCal.Map",
+		SymbolName:   symName,
 		ProposedVals: fp.ProposedMap,
+	}
+	if fp.TargetBlocked {
+		out.ShouldUpload = false
+		out.ShouldAdvance = false
+		out.Warning = fp.TargetBlockReason
+		out.ConsoleMsg = fmt.Sprintf("AUTO-TUNE: %s (holding %.0f mg/c)", fp.TargetBlockReason, targetMgC)
+		return out
 	}
 	if fp.KnockDetected {
 		out.ShouldAdvance = false
@@ -385,12 +396,12 @@ func DecideAutoFuelOutcome(fp FuelProposal, targetMgC float64) AutoPullOutcome {
 	out.ShouldAdvance = true
 	if fp.UpdatedCells > 0 {
 		out.ShouldUpload = true
-		out.ConsoleMsg = fmt.Sprintf("AUTO-TUNE: Uploaded BFuelCal.Map to SRAM (%d cell(s) updated from %d valid samples at %.0f mg/c).",
-			fp.UpdatedCells, fp.ValidSamples, targetMgC)
+		out.ConsoleMsg = fmt.Sprintf("AUTO-TUNE: Uploaded %s to SRAM (%d cell(s) updated from %d valid samples at %.0f mg/c).",
+			symName, fp.UpdatedCells, fp.ValidSamples, targetMgC)
 	} else {
 		out.ShouldUpload = false
-		out.ConsoleMsg = fmt.Sprintf("AUTO-TUNE: BFuelCal.Map already on target at %.0f mg/c (%d valid samples, 0 cell deltas).",
-			targetMgC, fp.ValidSamples)
+		out.ConsoleMsg = fmt.Sprintf("AUTO-TUNE: %s already on target at %.0f mg/c (%d valid samples, 0 cell deltas).",
+			symName, targetMgC, fp.ValidSamples)
 	}
 	return out
 }

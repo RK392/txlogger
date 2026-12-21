@@ -184,6 +184,11 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 				continue
 			}
 
+			// Require active closed-loop regulation (Lambda.Status == 0) when logged.
+			if len(lamStatus) >= f.N && !math.IsNaN(lamStatus[i]) && int(math.Round(lamStatus[i])) != 0 {
+				continue
+			}
+
 			// Temperature gates
 			if len(tEng) >= f.N && !math.IsNaN(tEng[i]) && tEng[i] < cfg.Settings.MinTEngine {
 				continue
@@ -215,7 +220,7 @@ func AnalyzeInjectors(cfg InjectorAnalysisConfig) InjectorAnalysisResult {
 			if len(lamAligned) >= f.N && lamValid[i] && mVal >= minMAF && mVal <= maxMAF {
 				lam := lamAligned[i]
 				if lam >= 0.92 && lam <= 1.08 {
-					bf := Lookup2D(cfg.Model.AirXSP, cfg.Model.RpmYSP, cfg.Model.BFuelMap, mVal, rVal)
+					bf := cfg.Model.BlendedBFuel(mVal, rVal)
 					x := (mVal * bf / afrStoich) * 1000.0
 					y := dtRef + (pwVal-dtV)*lam
 					bIdx := int((mVal - minMAF) / binWidth)
@@ -574,10 +579,13 @@ func (w *InjectorAnalyzerWidget) Recalculate() {
 	w.lastBattSP = sp
 	w.lastBattTab = tab
 
-	var xData, yData, bfMap []float64
+	var xData, yData, bfMap, e85Map []float64
 	if w.updater != nil {
 		if x, y, z, err := w.updater.GetFuelMap("BFuelCal.Map"); err == nil && len(z) == len(x)*len(y) {
 			xData, yData, bfMap = x, y, z
+		}
+		if _, _, ez, err := w.updater.GetFuelMap("BFuelCal.StartMap"); err == nil && len(ez) == len(xData)*len(yData) {
+			e85Map = ez
 		}
 	}
 	if len(bfMap) == 0 {
@@ -609,6 +617,7 @@ func (w *InjectorAnalyzerWidget) Recalculate() {
 	}
 
 	afrE00, afrE85 := loadE85AFRCalibration(w.updater)
+	ethMinFuel, ethMaxFuel := LoadE85FuelBlendCalibration(w.updater)
 	res := AnalyzeInjectors(InjectorAnalysisConfig{
 		Files:          files,
 		WidebandSeries: wbSeries,
@@ -619,7 +628,10 @@ func (w *InjectorAnalyzerWidget) Recalculate() {
 			AirXSP:        xData,
 			RpmYSP:        yData,
 			BFuelMap:      bfMap,
+			E85FuelMap:    e85Map,
 			EthanolPct:    eth,
+			EthActMinFuel: ethMinFuel,
+			EthActMaxFuel: ethMaxFuel,
 			AFRE00:        afrE00,
 			AFRE85:        afrE85,
 		},

@@ -149,7 +149,11 @@ func isCalibrationSymbol(sym *symbol.Symbol) bool {
 	if sym == nil || sym.Length == 0 || len(sym.Bytes()) != int(sym.Length) {
 		return false
 	}
-	if sym.Type&symbol.KONST != 0 {
+	// Accept KONST calibration symbols (0x02) and flash-backed *Adap.* tables
+	// (symbol type bit 0x40, e.g. DisplAdap.AD_ScannerSP, LamScannerTab1..4,
+	// ScannerSelect), while runtime-only RAM variables are excluded above via
+	// len(sym.Bytes()) != int(sym.Length).
+	if sym.Type&(symbol.KONST|0x40) != 0 {
 		return true
 	}
 	return strings.Contains(sym.Name, "Cal.") || strings.HasSuffix(sym.Name, "!")

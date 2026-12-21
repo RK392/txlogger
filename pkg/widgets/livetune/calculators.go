@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sort"
 
+	symbol "github.com/roffe/ecusymbol"
 	"github.com/roffe/txlogger/pkg/widgets/matrixbuilder"
 )
 
@@ -22,10 +24,11 @@ type PullSample struct {
 	PFac          float64 // BoostProt.PFac (raw 0.1% PWM, CF=1)
 	IFac          float64 // BoostProt.IFac (raw 0.1% PWM, CF=1)
 	DFac          float64 // BoostProt.DFac (raw 0.1% PWM, CF=1)
-	OffsetHighAlt float64 // BoostProt.OffsetHighAlt (raw 0.1% PWM, CF=1)
-	OffsetTemp    float64 // BoostProt.OffsetTemp (raw 0.1% PWM, CF=1)
-	PWME85Adj     float64 // BoostProt.pwm_E85adj (raw 0.1% PWM, CF=1)
-	BoostAdap     float64 // BoostAdap.Adaption (raw 0.1% PWM, CF=1)
+	OffsetHighAlt  float64 // BoostProt.OffsetHighAlt (raw 0.1% PWM, CF=1)
+	OffsetTemp     float64 // BoostProt.OffsetTemp (raw 0.1% PWM, CF=1)
+	PWME85Adj      float64 // BoostProt.pwm_E85adj (raw 0.1% PWM, CF=1)
+	BoostAdap      float64 // BoostAdap.Adaption (raw 0.1% PWM, CF=1)
+	NoiseReduction float64 // BoostProt.NoiseReduction (raw 0.1% PWM, CF=1)
 
 	// Pedal, pressure, temps, FCut, speed
 	PedalOut        float64 // Out.X_AccPedal
@@ -36,9 +39,11 @@ type PullSample struct {
 	VehicleSpeed    float64 // In.v_Vehicle (km/h)
 	HasVehicleSpeed bool
 
-	// Fuel / Lambda / Knock
+	// Fuel / Lambda / Knock / E85
 	LambdaInt      float64 // Lambda.LambdaInt (%)
 	LambdaExternal float64 // Lambda.External
+	EthanolActual  float64 // E85.X_EthanolActual (raw 0.1% units, 0..850)
+	HasEthanol     bool
 	IgnOffset      float64 // IgnProt.fi_Offset (deg)
 	KnkCntCyl      [4]float64
 	HasKnkCnt      bool
@@ -89,9 +94,10 @@ func isActivePullSample(s PullSample, targetMgC float64) bool {
 	return true
 }
 
-// isIsolatedAdaptPulse detects T7's normal 1–2 tick -10.0° knock-reference
-// adaptation pulse (KnkAdaptCal.IgnOffset = -100): a sudden drop of <= -8.0°
-// that returns to >= -0.5° within <= 150 ms with zero cylinder knock counter increment.
+// isIsolatedAdaptPulse detects T7's normal 3-combustion -10.0° knock-reference
+// adaptation pulse (EU0DF25O 0x000477BE..0x000477EE, KnkAdaptCal.IgnOffset = -100):
+// a sudden drop of <= -8.0° that returns to >= -0.5° within <= 250 ms with zero
+// cylinder knock counter increment (covers 180 ms @ 2000 RPM down to 80 ms @ 4500 RPM).
 func isIsolatedAdaptPulse(samples []PullSample, i int, knkInc []bool) bool {
 	s := samples[i]
 	if math.IsNaN(s.IgnOffset) || s.IgnOffset > -8.0 {
@@ -100,7 +106,7 @@ func isIsolatedAdaptPulse(samples []PullSample, i int, knkInc []bool) bool {
 	start := i
 	for start > 0 && !math.IsNaN(samples[start-1].IgnOffset) && samples[start-1].IgnOffset < -0.5 {
 		start--
-		if samples[i].TimeSec-samples[start].TimeSec > 0.150 {
+		if samples[i].TimeSec-samples[start].TimeSec > 0.250 {
 			return false
 		}
 	}
@@ -115,7 +121,7 @@ func isIsolatedAdaptPulse(samples []PullSample, i int, knkInc []bool) bool {
 		if end < len(knkInc) && knkInc[end] {
 			return false
 		}
-		if samples[end].TimeSec-samples[start].TimeSec > 0.150 {
+		if samples[end].TimeSec-samples[start].TimeSec > 0.250 {
 			return false
 		}
 		if !math.IsNaN(samples[end].IgnOffset) && samples[end].IgnOffset >= -0.5 {
@@ -222,8 +228,95 @@ func CheckPullKnock(samples []PullSample, retardThreshold float64) (blocked bool
 	return ka.AnyKnock, ka.Reason
 }
 
-// FuelProposal holds the proposed RAM_BFuelCal.Map update from a captured pull.
+// FuelTargetSelection resolves which T7 VE map Live Tune should modify for
+// the current ethanol percentage and E85Cal.X_EthActMinFuel/MaxFuel bounds.
+type FuelTargetSelection struct {
+	SymbolName  string
+	BlendWeight float64
+	Blocked     bool
+	Warning     string
+}
+
+// SelectLiveFuelTarget chooses the Live Tune fuel target table based on
+// EU0DF25O's E85.X_BlendFuel weight:
+//   - w <= 0.10: BFuelCal.Map
+//   - w >= 0.90: BFuelCal.StartMap
+//   - 0.10 < w < 0.90: blocked unless manualOverride explicitly selects
+//     "BFuelCal.Map" or "BFuelCal.StartMap" (which then de-blends explicitly).
+func SelectLiveFuelTarget(ethanolPct, minFuelTenths, maxFuelTenths float64, manualOverride string) FuelTargetSelection {
+	w := matrixbuilder.EthanolFuelBlendWeight(ethanolPct, minFuelTenths, maxFuelTenths)
+	if manualOverride == "BFuelCal.Map" || manualOverride == "BFuelCal.StartMap" {
+		warn := ""
+		if w > 0.10 && w < 0.90 {
+			warn = fmt.Sprintf("Mid-blend ethanol (%.1f%%, w=%.0f%%): manually targeting %s with explicit de-blending", ethanolPct, w*100, manualOverride)
+		}
+		return FuelTargetSelection{
+			SymbolName:  manualOverride,
+			BlendWeight: w,
+			Blocked:     false,
+			Warning:     warn,
+		}
+	}
+	if w <= 0.10 {
+		return FuelTargetSelection{
+			SymbolName:  "BFuelCal.Map",
+			BlendWeight: w,
+		}
+	}
+	if w >= 0.90 {
+		return FuelTargetSelection{
+			SymbolName:  "BFuelCal.StartMap",
+			BlendWeight: w,
+		}
+	}
+	return FuelTargetSelection{
+		SymbolName:  "",
+		BlendWeight: w,
+		Blocked:     true,
+		Warning:     fmt.Sprintf("Mid-blend ethanol (%.1f%%, blend=%.0f%%) — select BFuelCal.Map or BFuelCal.StartMap manually before uploading", ethanolPct, w*100),
+	}
+}
+
+// BlendedLiveMaxLoad computes the per-RPM closed-loop airmass boundary from
+// LambdaCal.MaxLoadNormTab and LambdaCal.MaxLoadE85Tab using
+// LambdaCal.X_EthActSP / LambdaCal.X_BlendLambdaTAB (EU0DF25O 0x0003FE0C..0x0003FF48).
+func BlendedLiveMaxLoad(fw symbol.FirmwareFile, yAxis []float64, ethanolPct float64) []float64 {
+	var rpmLim, normTab, e85Tab, ethSP, blendTab []float64
+	if fw != nil {
+		if ml := fw.GetByName("LambdaCal.MaxLoadNormTab"); ml != nil && len(ml.Float64s()) > 0 {
+			normTab = ml.Float64s()
+			if e85 := fw.GetByName("LambdaCal.MaxLoadE85Tab"); e85 != nil && len(e85.Float64s()) == len(normTab) {
+				e85Tab = e85.Float64s()
+			}
+			if sr := fw.GetByName("LambdaCal.RpmSp"); sr != nil && len(sr.Float64s()) == len(normTab) {
+				rpmLim = sr.Float64s()
+			} else if sr := fw.GetByName("LambdaCal.n_EngYSP"); sr != nil && len(sr.Float64s()) == len(normTab) {
+				rpmLim = sr.Float64s()
+			} else if len(yAxis) == len(normTab) {
+				rpmLim = yAxis
+			}
+		}
+		if sp, tab := fw.GetByName("LambdaCal.X_EthActSP"), fw.GetByName("LambdaCal.X_BlendLambdaTAB"); sp != nil && tab != nil {
+			sv, tv := sp.Float64s(), tab.Float64s()
+			if len(sv) > 0 && len(sv) == len(tv) {
+				ethSP, blendTab = sv, tv
+			}
+		}
+	}
+	if len(normTab) == 0 || len(rpmLim) != len(normTab) {
+		rpmLim = matrixbuilder.DefaultClosedLoopRpm
+		normTab = matrixbuilder.DefaultClosedLoopMaxLoad
+		e85Tab = matrixbuilder.DefaultClosedLoopMaxLoadE85
+	}
+	return matrixbuilder.BlendedClosedLoopMaxLoad(yAxis, rpmLim, normTab, e85Tab, ethanolPct, ethSP, blendTab)
+}
+
+// FuelProposal holds the proposed RAM_BFuelCal.Map / RAM_BFuelCal.StartMap update from a captured pull.
 type FuelProposal struct {
+	TargetSymbol       string
+	BlendWeight        float64
+	TargetBlocked      bool
+	TargetBlockReason  string
 	ProposedMap        []float64
 	Deltas             []float64
 	CellHits           []int
@@ -253,8 +346,33 @@ func ComputeLiveFuelProposal(
 	settings matrixbuilder.TuningSettings,
 	maxStepPct float64,
 ) FuelProposal {
+	return ComputeLiveFuelProposalForTarget(
+		samples, targetMgC, xAxis, yAxis, curMap, nil, targetLambda,
+		"BFuelCal.Map", 0.0, gate, settings, maxStepPct,
+	)
+}
+
+// ComputeLiveFuelProposalForTarget computes clamped RAM_BFuelCal.Map or
+// RAM_BFuelCal.StartMap cell updates with optional Biopower flex-fuel
+// de-blending against otherMap using blendWeight (EU0DF25O E85.X_BlendFuel/1024).
+func ComputeLiveFuelProposalForTarget(
+	samples []PullSample,
+	targetMgC float64,
+	xAxis, yAxis []float64,
+	curMap, otherMap, targetLambda []float64,
+	targetSymbol string,
+	blendWeight float64,
+	gate GearGateConfig,
+	settings matrixbuilder.TuningSettings,
+	maxStepPct float64,
+) FuelProposal {
 	nCells := len(curMap)
+	if targetSymbol == "" {
+		targetSymbol = "BFuelCal.Map"
+	}
 	res := FuelProposal{
+		TargetSymbol: targetSymbol,
+		BlendWeight:  blendWeight,
 		ProposedMap:  slices.Clone(curMap),
 		Deltas:       make([]float64, nCells),
 		CellHits:     make([]int, nCells),
@@ -430,6 +548,8 @@ func ComputeLiveFuelProposal(
 	}
 
 	rawProposed := slices.Clone(curMap)
+	isStartMap := targetSymbol == "BFuelCal.StartMap"
+	w := math.Min(math.Max(blendWeight, 0), 1)
 	for i, ratios := range cellRatios {
 		res.CellHits[i] = len(ratios)
 		if len(ratios) < minHits {
@@ -437,7 +557,26 @@ func ComputeLiveFuelProposal(
 		}
 		slices.Sort(ratios)
 		med := ratios[len(ratios)/2]
-		rawProposed[i] = curMap[i] * med
+		curVal := curMap[i]
+		otherVal := curVal
+		if i < len(otherMap) && otherMap[i] > 0 {
+			otherVal = otherMap[i]
+		}
+		if isStartMap {
+			if w < 0.05 || len(otherMap) != nCells {
+				rawProposed[i] = curVal * med
+			} else {
+				curBlended := (1.0-w)*otherVal + w*curVal
+				rawProposed[i] = (curBlended*med - (1.0-w)*otherVal) / w
+			}
+		} else {
+			if w <= 0 || (1.0-w) < 0.05 || len(otherMap) != nCells {
+				rawProposed[i] = curVal * med
+			} else {
+				curBlended := (1.0-w)*curVal + w*otherVal
+				rawProposed[i] = (curBlended*med - w*otherVal) / (1.0 - w)
+			}
+		}
 	}
 
 	res.ProposedMap = ClampBFuelValues(curMap, rawProposed, maxStepPct)
@@ -474,11 +613,23 @@ func ComputeLiveFuelProposal(
 	return res
 }
 
+// PIDCellCoord identifies one cell of BoostCal.PMap/IMap/DMap (7x7:
+// BoostCal.PIDXSP = LoadDiff in mg/c, BoostCal.PIDYSP = RPM).
+type PIDCellCoord struct {
+	Row      int
+	Col      int
+	Idx      int
+	RPM      float64
+	LoadDiff float64 // Boost.SetValue - MAF.m_AirInletBoost (EU0DF25O 0x0001B620..0x0001B62C)
+	Hits     int
+}
+
 // BoostProposal holds the proposed RAM_BoostCal.RegMap update and pull diagnostics.
 type BoostProposal struct {
 	ProposedRegMap []float64
 	Deltas         []float64
 	CellHits       []int
+	HitPIDCells    []PIDCellCoord
 	UpdatedCells   int
 	ValidSamples   int
 	PeakOvershoot  float64 // max(m_AirInletBoost - Boost.SetValue) in mg/c
@@ -618,9 +769,9 @@ func ComputeLiveBoostProposal(
 			targetPWM = curRegMap[idx] + frac*(s.IFac/10.0)
 		} else {
 			// In EU0DF25O (0x0001B774..0x0001B796), final PWM = RegConValue +
-			// pwm_E85adj + OffsetHighAlt + OffsetTemp + BoostAdap.Adaption + P + I + D,
+			// pwm_E85adj + OffsetHighAlt + OffsetTemp + BoostAdap.Adaption + P + I + D + NoiseReduction,
 			// all summed in 0.1% PWM tenths; Out.PWM_BoostCntrl has CF=0.1 (%).
-			offsetsPct := (s.OffsetHighAlt + s.OffsetTemp + s.PWME85Adj + s.BoostAdap) / 10.0
+			offsetsPct := (s.OffsetHighAlt + s.OffsetTemp + s.PWME85Adj + s.BoostAdap + s.NoiseReduction) / 10.0
 			targetPWM = s.OutPWMBst - offsetsPct
 		}
 		cellTargets[idx] = append(cellTargets[idx], targetPWM)
@@ -691,6 +842,114 @@ func SetBoostAdaptationFrozen(session *Session, freeze bool) error {
 		}
 	}
 	return nil
+}
+
+// ComputeHitPIDCells identifies all (RPM, LoadDiff) cells in BoostCal.PMap/IMap/DMap
+// exercised during valid gated WOT samples of a captured pull, using EU0DF25O's exact
+// LoadDiff = Boost.SetValue - MAF.m_AirInletBoost sign convention (0x0001B620..0x0001B62C).
+func ComputeHitPIDCells(
+	samples []PullSample,
+	targetMgC float64,
+	pidXSP, pidYSP []float64,
+	gate GearGateConfig,
+) []PIDCellCoord {
+	if len(samples) == 0 || len(pidXSP) == 0 || len(pidYSP) == 0 {
+		return nil
+	}
+	cols := len(pidXSP)
+	hitMap := make(map[int]*PIDCellCoord)
+	prevGear := 0
+	for _, s := range samples {
+		if s.PedalOut <= 90.0 {
+			prevGear = s.GearCode
+			continue
+		}
+		evalMAF := s.MAF
+		if evalMAF <= 0 {
+			evalMAF = s.BoostSetValue
+		}
+		if evalMAF <= 0 {
+			evalMAF = targetMgC
+		}
+		gr := gate.EvaluateSample(SampleGateInput{
+			HasGearChannel:  s.HasGear,
+			GearCode:        s.GearCode,
+			PrevGearCode:    prevGear,
+			HasPedal:        true,
+			PedalOut:        s.PedalOut,
+			HasActiveAirDem: s.HasActiveAirDem,
+			ActiveAirDem:    s.ActiveAirDem,
+			HasIgnOffset:    !math.IsNaN(s.IgnOffset),
+			IgnOffset:       s.IgnOffset,
+			TargetMgC:       evalMAF,
+			RPM:             s.RPM,
+		})
+		prevGear = s.GearCode
+		if !gr.Accepted {
+			continue
+		}
+		loadDiff := s.BoostSetValue - s.MAFBoost
+		c := nearestIdx(pidXSP, loadDiff)
+		r := nearestIdx(pidYSP, s.RPM)
+		idx := r*cols + c
+		if cell, ok := hitMap[idx]; ok {
+			cell.Hits++
+		} else {
+			hitMap[idx] = &PIDCellCoord{
+				Row:      r,
+				Col:      c,
+				Idx:      idx,
+				RPM:      pidYSP[r],
+				LoadDiff: pidXSP[c],
+				Hits:     1,
+			}
+		}
+	}
+	out := make([]PIDCellCoord, 0, len(hitMap))
+	for _, cell := range hitMap {
+		out = append(out, *cell)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Row != out[j].Row {
+			return out[i].Row < out[j].Row
+		}
+		return out[i].Col < out[j].Col
+	})
+	return out
+}
+
+// NudgePIDMapCells applies a manual delta to the specified (RPM, LoadDiff) cells
+// of BoostCal.PMap, BoostCal.IMap, or BoostCal.DMap in SRAM via UploadSymbolWithRetry,
+// returning the deduplicated list of nudged cell coordinates.
+func NudgePIDMapCells(session *Session, symbolName string, cells []PIDCellCoord, delta float64) ([]PIDCellCoord, error) {
+	if session == nil || session.ShadowFW() == nil {
+		return nil, fmt.Errorf("no live tune session loaded")
+	}
+	if len(cells) == 0 {
+		return nil, fmt.Errorf("no PID cells selected to nudge")
+	}
+	sym := session.ShadowFW().GetByName(symbolName)
+	if sym == nil {
+		return nil, fmt.Errorf("symbol %s not found", symbolName)
+	}
+	vals := sym.Float64s()
+	seen := make(map[int]bool, len(cells))
+	nudged := make([]PIDCellCoord, 0, len(cells))
+	for _, c := range cells {
+		if c.Idx < 0 || c.Idx >= len(vals) {
+			return nil, fmt.Errorf("cell index %d out of range [0, %d)", c.Idx, len(vals))
+		}
+		if seen[c.Idx] {
+			continue
+		}
+		seen[c.Idx] = true
+		vals[c.Idx] += delta
+		nudged = append(nudged, c)
+	}
+	if err := session.UploadSymbolWithRetry(symbolName, sym.EncodeFloat64s(vals), DefaultMaxRetries, DefaultRetryDelaysMS); err != nil {
+		return nil, err
+	}
+	return nudged, nil
 }
 
 // NudgePIDMap applies a manual delta to a single cell of BoostCal.PMap,

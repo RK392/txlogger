@@ -62,40 +62,25 @@ func IsSlipTransition(prevCode, currCode int) bool {
 }
 
 // IsActiveAirDemRejected reports whether an ECMStat.ST_ActiveAirDem code should
-// reject a pull sample in Live Tune.
-// Accepted during pulls:
-//   - 10: PedalMap
-//   - 20: Normal Engine Max Torque (TorqueCal.M_EngMaxAutTab WOT curve)
-//   - 50: BstKnkCal.MaxAirmassAu ceiling clamp when IgnProt.fi_Offset >= -0.5° (no knock)
-// Rejected:
-//   - 12: Idle
-//   - 21: TCM shift torque cut / traction control
-//   - 22–26, 29: Gearbox / stall / reverse / diff torque limits
-//   - 41: Deceleration
-//   - 50 with IgnProt.fi_Offset < -0.5°: real knock airmass cut
-//   - 61, 62: Tip-in / tip-out transient
-//   - 70: Fuel cut (FCut)
+// reject a pull sample in Live Tune using a strict allow-list verified against
+// EU0DF25O (0x0001AD38..0x0001AEF2):
+//   - Accepted ONLY:
+//     - 10: PedalMap
+//     - 20: Normal Engine Max Torque (TorqueCal.M_EngMaxAutTab WOT curve)
+//     - 50: BstKnkCal.MaxAirmassAu / MaxAirmass ceiling clamp when
+//       IgnProt.fi_Offset >= -0.5° (no knock)
+//   - Rejected: ALL other codes (11 cruise, 12 idle, 21 TCM/TCS, 22-26/28/29
+//     gearbox/brake/diff limits, 31 speed limit, 40/41 min/decel, 50 with
+//     Ioff < -0.5°, 51-55 rev/perf/turbo-speed/boost-fault limits, 61/62
+//     tip-in/out, 70 FCut, 71 E85 O2 fault, 80 coolant temp, and any unlisted code).
 func IsActiveAirDemRejected(activeAirDem int, ignOffset float64, hasIgnOffset bool) bool {
 	switch activeAirDem {
 	case 10, 20:
 		return false
 	case 50:
 		return hasIgnOffset && !math.IsNaN(ignOffset) && ignOffset < -0.5
-	case 12, // Idle
-		21, // TCM Shift Torque Cut / Traction Control
-		22, // Manual Gearbox Limit
-		23, // Automatic Gearbox Lim
-		24, // Stall Limit
-		25, // Special Mode
-		26, // Reverse Limit (Auto)
-		29, // Diff Prot (Automatic)
-		41, // Decel
-		61, // Tip-In Transient
-		62, // Tip-Out Transient
-		70: // Fuel Cut (FCut)
-		return true
 	default:
-		return false
+		return true
 	}
 }
 

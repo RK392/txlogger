@@ -932,3 +932,192 @@ func TestAutoTunerLifecycleAndWrapAround(t *testing.T) {
 		t.Fatal("expected CompleteUpload to reject stale generation after Stop")
 	}
 }
+
+func TestEU0DF25OActiveAirDemStrictAllowList(t *testing.T) {
+	// Strict allow-list verified against EU0DF25O 0x0001AD38..0x0001AEF2:
+	// Accept ONLY 10 (PedalMap), 20 (Engine Max Torque), and 50 with Ioff >= -0.5°.
+	if IsActiveAirDemRejected(10, 0, true) {
+		t.Error("code 10 (PedalMap) must be accepted")
+	}
+	if IsActiveAirDemRejected(20, 0, true) {
+		t.Error("code 20 (Engine Max Torque) must be accepted")
+	}
+	if IsActiveAirDemRejected(50, -0.5, true) {
+		t.Error("code 50 with Ioff = -0.5° must be accepted")
+	}
+	if !IsActiveAirDemRejected(50, -0.6, true) {
+		t.Error("code 50 with Ioff = -0.6° must be rejected")
+	}
+	// Every other EU0DF25O limiter/fault/unlisted code must be rejected.
+	rejected := []int{0, 11, 12, 21, 22, 23, 24, 25, 26, 28, 29, 31, 40, 41, 51, 52, 53, 55, 61, 62, 70, 71, 80, 99}
+	for _, code := range rejected {
+		if !IsActiveAirDemRejected(code, 0, true) {
+			t.Errorf("code %d must be rejected by strict allow-list", code)
+		}
+	}
+}
+
+func TestEU0DF25OAdaptPulse250msAndNoiseReduction(t *testing.T) {
+	// 1. 3-combustion KnkAdapt.IgnOffset (-10.0°) pulse lasting 200 ms at ~1800-2000 RPM
+	// with zero KnkCntCyl increment must be ignored as an adapt pulse (<= 250 ms).
+	adaptSamples := []PullSample{
+		{TimeSec: 0.00, RPM: 2000, MAF: 700, PedalOut: 99, IgnOffset: 0.0, HasKnkCnt: true, KnkCntCyl: [4]float64{1, 0, 0, 0}},
+		{TimeSec: 0.05, RPM: 2050, MAF: 720, PedalOut: 99, IgnOffset: -10.0, HasKnkCnt: true, KnkCntCyl: [4]float64{1, 0, 0, 0}},
+		{TimeSec: 0.15, RPM: 2100, MAF: 730, PedalOut: 99, IgnOffset: -10.0, HasKnkCnt: true, KnkCntCyl: [4]float64{1, 0, 0, 0}},
+		{TimeSec: 0.23, RPM: 2150, MAF: 740, PedalOut: 99, IgnOffset: -10.0, HasKnkCnt: true, KnkCntCyl: [4]float64{1, 0, 0, 0}},
+		{TimeSec: 0.25, RPM: 2200, MAF: 750, PedalOut: 99, IgnOffset: 0.0, HasKnkCnt: true, KnkCntCyl: [4]float64{1, 0, 0, 0}},
+	}
+	ka200 := AnalyzePullKnock(adaptSamples, 780, -0.5, -4.0)
+	if ka200.AnyKnock {
+		t.Fatalf("expected 200ms -10° pulse with 0 knock count increment to be ignored, got %q", ka200.Reason)
+	}
+	// Extending the pulse past 250 ms (300 ms) must trigger real knock.
+	longPulse := append([]PullSample(nil), adaptSamples...)
+	longPulse[4].TimeSec = 0.36
+	ka300 := AnalyzePullKnock(longPulse, 780, -0.5, -4.0)
+	if !ka300.AnyKnock {
+		t.Fatal("expected >250ms -10° retard pulse to be flagged as real knock")
+	}
+
+	// 2. BoostProt.NoiseReduction (raw 0.1% PWM tenths) must be subtracted in ComputeLiveBoostProposal.
+	gate := DefaultGearGateConfig()
+	settings := matrixbuilder.DefaultTuningSettings()
+	// OutPWMBst=55.0%, HighAlt=10 (1.0%), Temp=20 (2.0%), E85=-10 (-1.0%), BoostAdap=10 (1.0%), NoiseReduction=20 (2.0%)
+	// Sum of offsets = 5.0% -> target RegMap = 55.0 - 5.0 = 50.0%
+	var bSamples []PullSample
+	for i := 0; i < 6; i++ {
+		bSamples = append(bSamples, PullSample{
+			TimeSec: float64(i) * 0.1, RPM: 3500, MAF: 1000, MAFBoost: 1000, BoostSetValue: 1000,
+			PedalOut: 99, PressBar: 1.8, HasGear: true, GearCode: 11,
+			OutPWMBst: 55.0, OffsetHighAlt: 10, OffsetTemp: 20, PWME85Adj: -10, BoostAdap: 10, NoiseReduction: 20,
+		})
+	}
+	bp := ComputeLiveBoostProposal(bSamples, 1000, []float64{1000}, []float64{3500}, []float64{48.0}, gate, settings, 0.6, false, 5.0)
+	if math.Abs(bp.ProposedRegMap[0]-50.0) > 1e-6 {
+		t.Errorf("NoiseReduction feedforward ProposedRegMap[0] = %.2f, want 50.0", bp.ProposedRegMap[0])
+	}
+}
+
+func TestEU0DF25OLiveE85TargetSelectionAndMaxLoadBlend(t *testing.T) {
+	// 1. Target selection thresholds under EU0DF25O E85Cal.X_EthActMinFuel=80, MaxFuel=850
+	if sel := SelectLiveFuelTarget(6.9, 80, 850, ""); sel.Blocked || sel.SymbolName != "BFuelCal.Map" || sel.BlendWeight != 0 {
+		t.Fatalf("E=6.9%% auto sel = %+v, want BFuelCal.Map (w=0, unblocked)", sel)
+	}
+	if sel := SelectLiveFuelTarget(15.7, 80, 850, ""); sel.Blocked || sel.SymbolName != "BFuelCal.Map" {
+		t.Fatalf("E=15.7%% (w=0.10) auto sel = %+v, want BFuelCal.Map", sel)
+	}
+	if sel := SelectLiveFuelTarget(77.3, 80, 850, ""); sel.Blocked || sel.SymbolName != "BFuelCal.StartMap" {
+		t.Fatalf("E=77.3%% (w=0.90) auto sel = %+v, want BFuelCal.StartMap", sel)
+	}
+	// Mid-blend (E=46.5%, w=0.50) must block Auto upload and require manual target selection
+	midSel := SelectLiveFuelTarget(46.5, 80, 850, "")
+	if !midSel.Blocked || midSel.SymbolName != "" || midSel.Warning == "" {
+		t.Fatalf("E=46.5%% auto sel = %+v, want Blocked=true with warning", midSel)
+	}
+	autoOut := DecideAutoFuelOutcome(FuelProposal{TargetBlocked: true, TargetBlockReason: midSel.Warning}, 900)
+	if autoOut.ShouldUpload || autoOut.ShouldAdvance || autoOut.Warning == "" {
+		t.Fatalf("mid-blend DecideAutoFuelOutcome = %+v, want hold without upload", autoOut)
+	}
+
+	// Manual override at E=46.5% (w=0.50) de-blends BFuelCal.Map against BFuelCal.StartMap
+	manSel := SelectLiveFuelTarget(46.5, 80, 850, "BFuelCal.Map")
+	if manSel.Blocked || manSel.SymbolName != "BFuelCal.Map" || math.Abs(manSel.BlendWeight-0.5) > 1e-9 {
+		t.Fatalf("E=46.5%% manual sel = %+v, want BFuelCal.Map w=0.5", manSel)
+	}
+	gate := DefaultGearGateConfig()
+	settings := matrixbuilder.DefaultTuningSettings()
+	settings.EnableWidebandLagShift = false
+	settings.MinValidSamplesOL = 3
+	// CurMap = 1.00, OtherMap (StartMap) = 1.20, w = 0.50 -> blended = 1.10.
+	// Measured lambda = 0.84 vs target 0.80 (+5% lean -> target blended = 1.155)
+	// De-blended BFuelCal.Map = (1.155 - 0.5*1.20) / 0.5 = 1.11 (clamped by ±15% -> 1.11).
+	var samples []PullSample
+	for i := 0; i < 5; i++ {
+		samples = append(samples, PullSample{
+			TimeSec: float64(i) * 0.1, RPM: 3920, MAF: 900, PedalOut: 99,
+			VehicleSpeed: 90, HasVehicleSpeed: true, LambdaExternal: 0.84,
+			HasGear: true, GearCode: 11, TEngine: 86,
+		})
+	}
+	fp := ComputeLiveFuelProposalForTarget(samples, 900, []float64{900}, []float64{3920},
+		[]float64{1.00}, []float64{1.20}, []float64{0.80}, "BFuelCal.Map", 0.50, gate, settings, 15.0)
+	if fp.ProposedMap[0] != 1.11 {
+		t.Errorf("mid-blend de-blended ProposedMap[0] = %.2f, want 1.11", fp.ProposedMap[0])
+	}
+
+	// 2. BlendedLiveMaxLoad reads LambdaCal.MaxLoadNormTab + MaxLoadE85Tab + X_BlendLambdaTAB
+	fw := newFakeOpenT7FW()
+	add1D := func(name string, addr uint32, vals []float64) {
+		sym := &symbol.Symbol{Name: name, Address: addr, Type: symbol.KONST, Correctionfactor: 1.0}
+		enc := sym.EncodeFloat64s(vals)
+		sym.Length = uint16(len(enc))
+		_ = sym.SetData(enc)
+		fw.Add(sym)
+	}
+	add1D("LambdaCal.RpmSp", 0x00F0847E, []float64{2400, 5060})
+	add1D("LambdaCal.MaxLoadNormTab", 0x00F084DE, []float64{630, 450})
+	add1D("LambdaCal.MaxLoadE85Tab", 0x00F08830, []float64{1150, 570})
+	add1D("LambdaCal.X_EthActSP", 0x00F088BA, []float64{150, 250, 450, 650, 850})
+	add1D("LambdaCal.X_BlendLambdaTAB", 0x00F088B0, []float64{0, 154, 358, 512, 1024})
+
+	ml65 := BlendedLiveMaxLoad(fw, []float64{2400, 5060}, 65.0)
+	if math.Abs(ml65[0]-890) > 1e-6 || math.Abs(ml65[1]-510) > 1e-6 {
+		t.Errorf("BlendedLiveMaxLoad(65%%) = %v, want [890 510]", ml65)
+	}
+}
+
+func TestEU0DF25OPIDHitCellsAndNudgeCells(t *testing.T) {
+	pidXSP := []float64{-200, -100, -50, 0, 30, 100, 200}
+	pidYSP := []float64{1000, 1600, 2000, 3000, 4000, 5000, 6000}
+	gate := DefaultGearGateConfig()
+
+	// EU0DF25O 0x0001B620..0x0001B62C: LoadDiff = Boost.SetValue - MAF.m_AirInletBoost.
+	// Sample 1: 3000 RPM (row 3), SetValue=1000, MAFBoost=970 -> LoadDiff=+30 (col 4) -> idx = 3*7+4 = 25
+	// Sample 2: 4000 RPM (row 4), SetValue=1000, MAFBoost=1050 -> LoadDiff=-50 (col 2) -> idx = 4*7+2 = 30
+	samples := []PullSample{
+		{TimeSec: 0.0, RPM: 3000, MAF: 970, MAFBoost: 970, BoostSetValue: 1000, PedalOut: 99, HasGear: true, GearCode: 11},
+		{TimeSec: 0.1, RPM: 4000, MAF: 1050, MAFBoost: 1050, BoostSetValue: 1000, PedalOut: 99, HasGear: true, GearCode: 11},
+	}
+	hits := ComputeHitPIDCells(samples, 1000, pidXSP, pidYSP, gate)
+	if len(hits) != 2 {
+		t.Fatalf("expected 2 hit PID cells, got %d (%+v)", len(hits), hits)
+	}
+	if hits[0].Idx != 25 || hits[0].RPM != 3000 || hits[0].LoadDiff != 30 {
+		t.Errorf("hits[0] = %+v, want idx=25 (3000 RPM, +30 mg/c)", hits[0])
+	}
+	if hits[1].Idx != 30 || hits[1].RPM != 4000 || hits[1].LoadDiff != -50 {
+		t.Errorf("hits[1] = %+v, want idx=30 (4000 RPM, -50 mg/c)", hits[1])
+	}
+
+	// Build a mock 7x7 BoostCal.PMap and verify NudgePIDMapCells updates ONLY hit cells (leaving [0,0] untouched).
+	fw := newFakeOpenT7FW()
+	pmapVals := make([]float64, 49)
+	for i := range pmapVals {
+		pmapVals[i] = 50
+	}
+	pmapSym := &symbol.Symbol{
+		Name: "BoostCal.PMap", Address: 0x00F06082,
+		Type: symbol.KONST | symbol.SIGNED, Correctionfactor: 1.0,
+	}
+	pmapEnc := pmapSym.EncodeFloat64s(pmapVals)
+	pmapSym.Length = uint16(len(pmapEnc))
+	_ = pmapSym.SetData(pmapEnc)
+	fw.Add(pmapSym)
+
+	w := newFakeRAMWriter(0)
+	sess := NewSession("test.bin", make([]byte, 64), fw, w, nil)
+	nudged, err := NudgePIDMapCells(sess, "BoostCal.PMap", hits, +5)
+	if err != nil {
+		t.Fatalf("NudgePIDMapCells failed: %v", err)
+	}
+	if len(nudged) != 2 {
+		t.Fatalf("nudged count = %d, want 2", len(nudged))
+	}
+	got := fw.GetByName("BoostCal.PMap").Float64s()
+	if got[0] != 50 {
+		t.Errorf("BoostCal.PMap[0,0] = %.0f, want 50 (must NOT be nudged)", got[0])
+	}
+	if got[25] != 55 || got[30] != 55 {
+		t.Errorf("hit cells got[25]=%.0f got[30]=%.0f, want 55, 55", got[25], got[30])
+	}
+}

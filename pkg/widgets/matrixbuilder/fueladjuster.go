@@ -71,11 +71,112 @@ var HardcodedBaseTargetAFR = []float64{
 	14.70, 14.70, 14.70, 14.70, 14.70, 14.70, 14.70, 14.70, 14.70, 14.70, 14.70, 13.20, 13.00, 12.80, 12.60, 12.40, 12.20, 12.00,
 }
 
-// Default Trionic 7 stoichiometric AFR calibration values (E85Cal.AFR_E00 / 100 and E85Cal.AFR_E85 / 100).
+// Default Trionic 7 stoichiometric AFR calibration values (E85Cal.AFR_E00 / 100 and E85Cal.AFR_E85 / 100),
+// Biopower fuel-map blend bounds (E85Cal.X_EthActMinFuel / X_EthActMaxFuel in 0.1% units),
+// and closed-loop max-load blend table (LambdaCal.X_EthActSP / X_BlendLambdaTAB, 0..1024).
 const (
-	DefaultAFRE00 = 14.65
-	DefaultAFRE85 = 9.84
+	DefaultAFRE00        = 14.65
+	DefaultAFRE85        = 9.84
+	DefaultEthActMinFuel = 80.0  // 8.0% ethanol (EU0DF25O E85Cal.X_EthActMinFuel)
+	DefaultEthActMaxFuel = 850.0 // 85.0% ethanol (EU0DF25O E85Cal.X_EthActMaxFuel)
 )
+
+var (
+	DefaultLambdaBlendEthSP = []float64{150, 250, 450, 650, 850}
+	DefaultLambdaBlendTab   = []float64{0, 154, 358, 512, 1024}
+)
+
+// EthanolFuelBlendWeight computes Trionic 7's E85.X_BlendFuel / 1024.0 weight
+// (EU0DF25O 0x0003BE8C..0x0003BEE0): clamped linear interpolation of ethanol
+// (in 0.1% units) between E85Cal.X_EthActMinFuel and E85Cal.X_EthActMaxFuel.
+// Below minFuel (default 8.0%), weight is 0.0 (100% BFuelCal.Map).
+func EthanolFuelBlendWeight(ethanolPct, minFuelTenths, maxFuelTenths float64) float64 {
+	if maxFuelTenths <= 0 || maxFuelTenths <= minFuelTenths {
+		minFuelTenths = DefaultEthActMinFuel
+		maxFuelTenths = DefaultEthActMaxFuel
+	}
+	ethTenths := ethanolPct * 10.0
+	if ethTenths <= minFuelTenths {
+		return 0
+	}
+	if ethTenths >= maxFuelTenths {
+		return 1
+	}
+	return (ethTenths - minFuelTenths) / (maxFuelTenths - minFuelTenths)
+}
+
+// EthanolLambdaBlendWeight computes Trionic 7's closed-loop max-load blend
+// fraction (EU0DF25O 0x0003FE0C..0x0003FF48):
+// Lookup1D(LambdaCal.X_EthActSP, LambdaCal.X_BlendLambdaTAB, eth_tenths) / 1024.0.
+func EthanolLambdaBlendWeight(ethanolPct float64, ethSP, blendTab []float64) float64 {
+	if len(ethSP) == 0 || len(ethSP) != len(blendTab) {
+		ethSP = DefaultLambdaBlendEthSP
+		blendTab = DefaultLambdaBlendTab
+	}
+	w := Lookup1D(ethSP, blendTab, ethanolPct*10.0) / 1024.0
+	if w < 0 {
+		return 0
+	}
+	if w > 1 {
+		return 1
+	}
+	return w
+}
+
+// BlendedClosedLoopMaxLoad computes per-RPM closed-loop airmass limits by
+// blending LambdaCal.MaxLoadNormTab and LambdaCal.MaxLoadE85Tab with
+// EthanolLambdaBlendWeight, matching EU0DF25O 0x0003FE0C..0x0003FF48.
+func BlendedClosedLoopMaxLoad(yData, rpmSp, normTab, e85Tab []float64, ethanolPct float64, ethSP, blendTab []float64) []float64 {
+	out := make([]float64, len(yData))
+	wLam := EthanolLambdaBlendWeight(ethanolPct, ethSP, blendTab)
+	hasE85 := len(e85Tab) > 0 && len(e85Tab) == len(rpmSp)
+	for r, rpm := range yData {
+		norm := Lookup1D(rpmSp, normTab, rpm)
+		if hasE85 && wLam > 0 {
+			e85 := Lookup1D(rpmSp, e85Tab, rpm)
+			out[r] = norm + wLam*(e85-norm)
+		} else {
+			out[r] = norm
+		}
+	}
+	return out
+}
+
+// LoadE85FuelBlendCalibration reads E85Cal.X_EthActMinFuel and
+// E85Cal.X_EthActMaxFuel (in tenths-of-a-percent) from the loaded binary,
+// falling back to DefaultEthActMinFuel (80) / DefaultEthActMaxFuel (850).
+func LoadE85FuelBlendCalibration(updater FuelUpdater) (minFuelTenths, maxFuelTenths float64) {
+	minFuelTenths, maxFuelTenths = DefaultEthActMinFuel, DefaultEthActMaxFuel
+	acc, ok := updater.(SymbolAccessor)
+	if !ok || acc == nil {
+		return minFuelTenths, maxFuelTenths
+	}
+	if vals, err := acc.GetSymbolFloat64s("E85Cal.X_EthActMinFuel"); err == nil && len(vals) > 0 && vals[0] >= 0 && vals[0] <= 1000 {
+		minFuelTenths = vals[0]
+	}
+	if vals, err := acc.GetSymbolFloat64s("E85Cal.X_EthActMaxFuel"); err == nil && len(vals) > 0 && vals[0] > 0 && vals[0] <= 1000 {
+		maxFuelTenths = vals[0]
+	}
+	if maxFuelTenths <= minFuelTenths {
+		return DefaultEthActMinFuel, DefaultEthActMaxFuel
+	}
+	return minFuelTenths, maxFuelTenths
+}
+
+func loadLambdaBlendCalibration(updater FuelUpdater) (ethSP, blendTab []float64) {
+	ethSP = DefaultLambdaBlendEthSP
+	blendTab = DefaultLambdaBlendTab
+	acc, ok := updater.(SymbolAccessor)
+	if !ok || acc == nil {
+		return ethSP, blendTab
+	}
+	sp, err1 := acc.GetSymbolFloat64s("LambdaCal.X_EthActSP")
+	tab, err2 := acc.GetSymbolFloat64s("LambdaCal.X_BlendLambdaTAB")
+	if err1 == nil && err2 == nil && len(sp) > 0 && len(sp) == len(tab) {
+		return sp, tab
+	}
+	return ethSP, blendTab
+}
 
 // EthanolStoichAFR returns the Trionic 7 stoichiometric air-fuel ratio for a
 // given ethanol percentage (0..85) using default E0/E85 calibration values
@@ -370,6 +471,8 @@ type FuelAdjustmentConfig struct {
 	CurrentFuel           []float64 // Base fuel map values (BFuelCal.Map or BFuelCal.StartMap)
 	OtherFuel             []float64 // Complementary fuel map (StartMap when tuning Map, or Map when tuning StartMap)
 	EthanolPct            float64   // Flex fuel ethanol percentage (0..85)
+	EthActMinFuel         float64   // E85Cal.X_EthActMinFuel (0.1% units; 0 => DefaultEthActMinFuel = 80)
+	EthActMaxFuel         float64   // E85Cal.X_EthActMaxFuel (0.1% units; 0 => DefaultEthActMaxFuel = 850)
 	TargetLambda          []float64 // Target lambda values (per cell)
 	ClosedLoop            []bool    // true = closed loop, false = open loop
 	Smoothing             float64   // 0.0 .. 1.0 (e.g. 0.5 for 50%)
@@ -563,15 +666,10 @@ func CalculateFuelAdjustment(cfg FuelAdjustmentConfig) FuelAdjustmentResult {
 		}
 		smoothedRatio := 1.0 + (correctionRatio-1.0)*smoothing
 
-		// Biopower Flexfuel blend weighting:
-		// w = ethanolPct / 85.0
+		// Biopower Flexfuel blend weighting (EU0DF25O 0x0003BE8C..0x0003EE52):
+		// w = clamp((eth_tenths - E85Cal.X_EthActMinFuel) / (E85Cal.X_EthActMaxFuel - E85Cal.X_EthActMinFuel), 0, 1)
 		// In Trionic 7, injected fuel is a blend: (1 - w)*BFuelCal.Map + w*BFuelCal.StartMap
-		w := cfg.EthanolPct / 85.0
-		if w < 0 {
-			w = 0
-		} else if w > 1 {
-			w = 1
-		}
+		w := EthanolFuelBlendWeight(cfg.EthanolPct, cfg.EthActMinFuel, cfg.EthActMaxFuel)
 
 		otherVal := curFuel
 		if i < len(cfg.OtherFuel) && cfg.OtherFuel[i] > 0 {
@@ -706,6 +804,10 @@ type FuelAdjusterWidget struct {
 	ethanolManual  bool
 	afrE00         float64
 	afrE85         float64
+	ethActMinFuel  float64
+	ethActMaxFuel  float64
+	lamBlendEthSP  []float64
+	lamBlendTab    []float64
 	smoothing      float64
 	targetMode     string // "Target AFR", "Target Lambda", "Match Bin Target (1 / BFuelCal.Map)"
 	targetMapMode  string // "Auto", "BFuelCal.Map", "BFuelCal.StartMap"
@@ -777,6 +879,8 @@ func NewFuelAdjusterWidget(mb *MatrixBuilder, updater FuelUpdater) *FuelAdjuster
 		}
 	}
 	afrE00, afrE85 := loadE85AFRCalibration(updater)
+	ethMinFuel, ethMaxFuel := LoadE85FuelBlendCalibration(updater)
+	lamEthSP, lamBlendTab := loadLambdaBlendCalibration(updater)
 	ethPct := 0.0
 	autoEth := 0.0
 	hasAuto := false
@@ -796,6 +900,10 @@ func NewFuelAdjusterWidget(mb *MatrixBuilder, updater FuelUpdater) *FuelAdjuster
 		hasAutoEthanol: hasAuto,
 		afrE00:         afrE00,
 		afrE85:         afrE85,
+		ethActMinFuel:  ethMinFuel,
+		ethActMaxFuel:  ethMaxFuel,
+		lamBlendEthSP:  lamEthSP,
+		lamBlendTab:    lamBlendTab,
 		smoothing:      0.50,
 		targetMode:     "Target AFR",
 		targetMapMode:  "Auto",
@@ -1345,46 +1453,64 @@ func (fa *FuelAdjusterWidget) updateTargetViewerDisplay() {
 }
 
 func (fa *FuelAdjusterWidget) getClosedLoopMaxLoadPerRow(regionSymbol string, yData []float64) []float64 {
-	var limitRpm, limitLoad []float64
+	var limitRpm, normLoad, e85Load []float64
 	if acc, ok := fa.updater.(SymbolAccessor); ok && acc != nil {
-		if vals, err := acc.GetSymbolFloat64s(regionSymbol); err == nil && len(vals) > 0 {
-			limitLoad = vals
+		if vals, err := acc.GetSymbolFloat64s("LambdaCal.MaxLoadNormTab"); err == nil && len(vals) > 0 {
+			normLoad = vals
+			if e85Vals, err := acc.GetSymbolFloat64s("LambdaCal.MaxLoadE85Tab"); err == nil && len(e85Vals) == len(normLoad) {
+				e85Load = e85Vals
+			}
+		} else if vals, err := acc.GetSymbolFloat64s(regionSymbol); err == nil && len(vals) > 0 {
+			normLoad = vals
+		}
+		if len(normLoad) > 0 {
 			for _, rpmSym := range []string{"LambdaCal.RpmSp", "LambdaCal.n_EngYSP"} {
-				if rpms, err := acc.GetSymbolFloat64s(rpmSym); err == nil && len(rpms) == len(limitLoad) {
+				if rpms, err := acc.GetSymbolFloat64s(rpmSym); err == nil && len(rpms) == len(normLoad) {
 					limitRpm = rpms
 					break
 				}
 			}
-			if len(limitRpm) == 0 && len(yData) == len(limitLoad) {
+			if len(limitRpm) == 0 && len(yData) == len(normLoad) {
 				limitRpm = yData
 			}
 		}
 	}
-	if len(limitLoad) == 0 || len(limitRpm) != len(limitLoad) {
+	if len(normLoad) == 0 || len(limitRpm) != len(normLoad) {
 		limitRpm = DefaultClosedLoopRpm
-		if regionSymbol == "LambdaCal.MaxLoadE85Tab" {
-			limitLoad = DefaultClosedLoopMaxLoadE85
-		} else {
-			limitLoad = DefaultClosedLoopMaxLoad
-		}
+		normLoad = DefaultClosedLoopMaxLoad
+		e85Load = DefaultClosedLoopMaxLoadE85
 	}
-	out := make([]float64, len(yData))
-	for r, rpm := range yData {
-		out[r] = Lookup1D(limitRpm, limitLoad, rpm)
-	}
-	return out
+	return BlendedClosedLoopMaxLoad(yData, limitRpm, normLoad, e85Load, fa.ethanolPct, fa.lamBlendEthSP, fa.lamBlendTab)
 }
 
 func (fa *FuelAdjusterWidget) getClosedLoopMask(regionSymbol string, xData, yData []float64) []bool {
+	// When SymbolAccessor is available, blend MaxLoadNormTab and MaxLoadE85Tab
+	// using LambdaCal.X_BlendLambdaTAB (matching EU0DF25O 0x0003FE0C..0x0003FF48).
+	if acc, ok := fa.updater.(SymbolAccessor); ok && acc != nil {
+		if _, err := acc.GetSymbolFloat64s("LambdaCal.MaxLoadNormTab"); err == nil {
+			maxLoadPerRow := fa.getClosedLoopMaxLoadPerRow(regionSymbol, yData)
+			mask := make([]bool, len(xData)*len(yData))
+			for r := range yData {
+				for c, air := range xData {
+					mask[r*len(xData)+c] = air <= maxLoadPerRow[r]
+				}
+			}
+			return mask
+		}
+	}
 	if fa.updater != nil {
 		if mask := fa.updater.GetClosedLoopRegion(regionSymbol, xData, yData); len(mask) == len(xData)*len(yData) {
 			return mask
 		}
 	}
-	if regionSymbol == "LambdaCal.MaxLoadE85Tab" {
-		return GetClosedLoopMask(xData, yData, DefaultClosedLoopRpm, DefaultClosedLoopMaxLoadE85)
+	maxLoadPerRow := BlendedClosedLoopMaxLoad(yData, DefaultClosedLoopRpm, DefaultClosedLoopMaxLoad, DefaultClosedLoopMaxLoadE85, fa.ethanolPct, fa.lamBlendEthSP, fa.lamBlendTab)
+	mask := make([]bool, len(xData)*len(yData))
+	for r := range yData {
+		for c, air := range xData {
+			mask[r*len(xData)+c] = air <= maxLoadPerRow[r]
+		}
 	}
-	return GetClosedLoopMask(xData, yData, DefaultClosedLoopRpm, DefaultClosedLoopMaxLoad)
+	return mask
 }
 
 func (fa *FuelAdjusterWidget) getBaseFuelMap(fuelSymbol string) (xData, yData, zData []float64) {
@@ -1419,14 +1545,27 @@ func (fa *FuelAdjusterWidget) loadInjectorModel(xData, yData, baseZ []float64) *
 	if err != nil || len(tab) != len(sp) {
 		return nil
 	}
+	petrolMap := baseZ
+	var e85Map []float64
+	if fa.updater != nil {
+		if _, _, mz, err := fa.updater.GetFuelMap("BFuelCal.Map"); err == nil && len(mz) == len(xData)*len(yData) {
+			petrolMap = mz
+		}
+		if _, _, ez, err := fa.updater.GetFuelMap("BFuelCal.StartMap"); err == nil && len(ez) == len(xData)*len(yData) {
+			e85Map = ez
+		}
+	}
 	return &InjectorModel{
 		InjectorConst: icVals[0],
 		BattCorrSP:    sp,
 		BattCorrTab:   tab,
 		AirXSP:        xData,
 		RpmYSP:        yData,
-		BFuelMap:      baseZ,
+		BFuelMap:      petrolMap,
+		E85FuelMap:    e85Map,
 		EthanolPct:    fa.ethanolPct,
+		EthActMinFuel: fa.ethActMinFuel,
+		EthActMaxFuel: fa.ethActMaxFuel,
 		AFRE00:        fa.afrE00,
 		AFRE85:        fa.afrE85,
 	}
@@ -1730,6 +1869,8 @@ func (fa *FuelAdjusterWidget) recalculate() {
 		CurrentFuel:           baseZ,
 		OtherFuel:             otherZ,
 		EthanolPct:            fa.ethanolPct,
+		EthActMinFuel:         fa.ethActMinFuel,
+		EthActMaxFuel:         fa.ethActMaxFuel,
 		TargetLambda:          fa.targetLambda,
 		ClosedLoop:            mask,
 		Smoothing:             fa.smoothing,

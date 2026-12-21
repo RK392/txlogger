@@ -420,3 +420,140 @@ func TestExtractEthanolPctFromLogs(t *testing.T) {
 		t.Fatal("expected ok=false when no logs have E85.X_EthanolActual")
 	}
 }
+
+// TestEU0DF25OLambdaStatusGatesAndMulFuelAdapt verifies:
+//   - Lambda.Status == 4 (KnkFuel) + 0.75s post-knock lockout (even when WOT returns to status 3)
+//   - Lambda.Status == 8 (transient) and 42 (Myrtilos.ExtraFuelFactor)
+//   - Closed-loop and AnalyzeInjectors require Lambda.Status == 0 when present
+//   - AdpFuelAdap.MulFuelAdapt (CF=1, raw 0.01%) and AdpFuelProt.MulFuelAdapt (CF=0.01, %)
+//     plus E85.X_BlendFuel fold accurately into PredictedBasePW.
+func TestEU0DF25OLambdaStatusGatesAndMulFuelAdapt(t *testing.T) {
+	// 1. MulFuelAdaptFactor scaling check (EU0DF25O ecusymbol CF=1.0 vs CF=0.01)
+	if f := MulFuelAdaptFactor(1000, 0, true, false); math.Abs(f-1.10) > 1e-9 {
+		t.Fatalf("MulFuelAdaptFactor(adap=1000) = %v, want 1.10", f)
+	}
+	if f := MulFuelAdaptFactor(0, 10.0, false, true); math.Abs(f-1.10) > 1e-9 {
+		t.Fatalf("MulFuelAdaptFactor(prot=10.0) = %v, want 1.10", f)
+	}
+
+	// 2. InjectorModel BlendedBFuel & PredictedBasePWWithMulAdapt
+	inj := &InjectorModel{
+		InjectorConst: 419.0,
+		BattCorrSP:    []float64{12.0, 14.0},
+		BattCorrTab:   []float64{815.0, 578.0},
+		AirXSP:        []float64{900},
+		RpmYSP:        []float64{3920},
+		BFuelMap:      []float64{1.20},
+		E85FuelMap:    []float64{1.00},
+		EthanolPct:    6.9, // <= 8.0% -> w = 0 -> pure BFuelMap 1.20
+		EthActMinFuel: 80,
+		EthActMaxFuel: 850,
+	}
+	if bf := inj.BlendedBFuel(900, 3920); math.Abs(bf-1.20) > 1e-9 {
+		t.Fatalf("E=6.9%% BlendedBFuel = %v, want 1.20", bf)
+	}
+	inj.EthanolPct = 46.5 // (465-80)/(850-80) = 0.50 -> midpoint 1.10
+	if bf := inj.BlendedBFuel(900, 3920); math.Abs(bf-1.10) > 1e-9 {
+		t.Fatalf("E=46.5%% BlendedBFuel = %v, want 1.10", bf)
+	}
+
+	// At +10% MulFuelAdapt (Adap=1000), t_InjBasic is 1.10x while DT(V) is unchanged.
+	// Without MulFuelAdapt folding, +10% would exceed MaxBasePWDeviationPct=7% and be rejected.
+	inj.EthanolPct = 6.9
+	pwWith10Pct := inj.PredictedBasePWWithMulAdapt(900, 3920, 13.6, 1.10)
+	pwBase := inj.PredictedBasePW(900, 3920, 13.6)
+	if pwWith10Pct <= pwBase*1.08 {
+		t.Fatalf("expected +10%% MulFuelAdapt PW (%.1f) well above base PW (%.1f)", pwWith10Pct, pwBase)
+	}
+
+	// Build OL log exercising:
+	//   t=0.0: Lambda.Status=3, t_InjActual matches +10% MulFuelAdapt -> ACCEPTED
+	//   t=0.5: Lambda.Status=8 (Trans.ST_Active) -> REJECTED (Trans)
+	//   t=1.0: Lambda.Status=42 (Myrtilos.ExtraFuelFactor) -> REJECTED (BasePW)
+	//   t=1.5: Lambda.Status=4 (KnkFuel) -> REJECTED (Knock) & opens 0.75s lockout [1.5..2.25]
+	//   t=2.0: Lambda.Status=3 (WOT overrides status 4, inside 0.75s lockout) -> REJECTED (Knock)
+	//   t=2.5: Lambda.Status=3 (outside 0.75s lockout) -> ACCEPTED
+	times := []float64{0.0, 0.5, 1.0, 1.5, 2.0, 2.5}
+	n := len(times)
+	maf := []float64{900, 900, 900, 900, 900, 900}
+	rpm := []float64{3920, 3920, 3920, 3920, 3920, 3920}
+	lam := []float64{0.82, 0.82, 0.82, 0.82, 0.82, 0.82}
+	tEng := []float64{88, 88, 88, 88, 88, 88}
+	tAir := []float64{30, 30, 30, 30, 30, 30}
+	uBatt := []float64{136, 136, 136, 136, 136, 136}
+	tInj := []float64{pwWith10Pct, pwWith10Pct, pwWith10Pct, pwWith10Pct, pwWith10Pct, pwWith10Pct}
+	mulAdap := []float64{1000, 1000, 1000, 1000, 1000, 1000}
+	lamStat := []float64{3, 8, 42, 4, 3, 3}
+
+	cfg := DefaultTuningSettings()
+	cfg.EnableWidebandLagShift = false
+	cfg.MaxBasePWDeviationPct = 7.0
+
+	olGrid := PreprocessAndBinFuelData([]LogFileData{{
+		Name: "ol_status.csv", Times: times, N: n,
+		Series: map[string][]float64{
+			"MAF.m_AirInlet":           maf,
+			"ActualIn.n_Engine":        rpm,
+			"Lambda.External":          lam,
+			"ActualIn.T_Engine":        tEng,
+			"ActualIn.T_AirInlet":      tAir,
+			"ActualIn.U_Batt":          uBatt,
+			"BFuelProt.t_InjActual":    tInj,
+			"AdpFuelAdap.MulFuelAdapt": mulAdap,
+			"Lambda.Status":            lamStat,
+		},
+	}}, "Lambda.External", []float64{900}, []float64{3920}, []bool{false}, 100, 100, cfg, inj)
+
+	if olGrid.ValidCounts[0] != 2 {
+		t.Fatalf("OL ValidCounts[0] = %d, want 2 (rows at t=0.0 and t=2.5); rej=%+v", olGrid.ValidCounts[0], olGrid.Rejections)
+	}
+	if olGrid.Rejections.TransRejected != 1 {
+		t.Errorf("TransRejected = %d, want 1 (Lambda.Status=8)", olGrid.Rejections.TransRejected)
+	}
+	if olGrid.Rejections.BasePWRejected != 1 {
+		t.Errorf("BasePWRejected = %d, want 1 (Lambda.Status=42)", olGrid.Rejections.BasePWRejected)
+	}
+	if olGrid.Rejections.KnockRejected != 2 {
+		t.Errorf("KnockRejected = %d, want 2 (Lambda.Status=4 + 0.75s post-knock lockout row)", olGrid.Rejections.KnockRejected)
+	}
+
+	// 3. Closed-loop preprocess requires Lambda.Status == 0 when present
+	clGrid := PreprocessAndBinFuelData([]LogFileData{{
+		Name: "cl_status.csv", Times: []float64{0, 0.5, 1.0}, N: 3,
+		Series: map[string][]float64{
+			"MAF.m_AirInlet":      {300, 300, 300},
+			"ActualIn.n_Engine":   {2400, 2400, 2400},
+			"Lambda.LambdaInt":    {2.0, 2.0, 2.0},
+			"ActualIn.T_Engine":   {88, 88, 88},
+			"ActualIn.T_AirInlet": {28, 28, 28},
+			"Lambda.Status":       {0, 3, 7}, // only row 0 has Lambda.Status==0
+		},
+	}}, "Lambda.LambdaInt", []float64{300}, []float64{2400}, []bool{true}, 100, 100, cfg, nil)
+	if clGrid.ValidCounts[0] != 1 {
+		t.Errorf("CL ValidCounts[0] = %d, want 1 (only Lambda.Status==0)", clGrid.ValidCounts[0])
+	}
+
+	// 4. AnalyzeInjectors requires Lambda.Status == 0 when present
+	injRes := AnalyzeInjectors(InjectorAnalysisConfig{
+		Files: []LogFileData{{
+			Name: "inj_status.csv", Times: []float64{0, 0.5, 1.0}, N: 3,
+			Series: map[string][]float64{
+				"MAF.m_AirInlet":        {200, 200, 200},
+				"ActualIn.n_Engine":     {2400, 2400, 2400},
+				"BFuelProt.t_InjActual": {2500, 2500, 2500},
+				"ActualIn.U_Batt":       {136, 136, 136},
+				"Lambda.External":       {1.00, 1.00, 1.00},
+				"Lambda.LambdaInt":      {0.0, 0.0, 0.0},
+				"ActualIn.T_Engine":     {88, 88, 88},
+				"ActualIn.T_AirInlet":   {28, 28, 28},
+				"Lambda.Status":         {0, 4, 8},
+			},
+		}},
+		Model:    *inj,
+		Settings: cfg,
+	})
+	if injRes.ValidRowsStepA != 1 || injRes.ValidRowsStepB != 1 {
+		t.Errorf("AnalyzeInjectors valid rows (StepA=%d, StepB=%d), want (1, 1) for Lambda.Status==0 only",
+			injRes.ValidRowsStepA, injRes.ValidRowsStepB)
+	}
+}

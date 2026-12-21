@@ -268,12 +268,37 @@ func TestTargetMapNames_EthanolSwitching(t *testing.T) {
 }
 
 func TestCalculateFuelAdjustment_FlexFuelDeblend(t *testing.T) {
-	// At E = 8.5% (w = 0.10):
+	// With EU0DF25O E85Cal.X_EthActMinFuel=80 (8.0%) and X_EthActMaxFuel=850 (85.0%):
+	// 1. Pump gas at E = 6.7% (<= 8.0%) -> w = 0.0 (100% BFuelCal.Map, zero StartMap blend),
+	//    while stoichiometric AFR still scales from 0.0% (14.27).
+	if w := EthanolFuelBlendWeight(6.7, 80, 850); w != 0 {
+		t.Fatalf("EthanolFuelBlendWeight(6.7%%, 80, 850) = %v, want 0", w)
+	}
+	if afr := EthanolStoichAFR(6.7); math.Abs(afr-14.27) > 0.01 {
+		t.Fatalf("EthanolStoichAFR(6.7%%) = %.3f, want ~14.27", afr)
+	}
+	cfgPump := FuelAdjustmentConfig{
+		ZSeries:      "Lambda.External",
+		TargetSymbol: "BFuelCal.Map",
+		LearnedZ:     []float64{0.8925}, // +5% lean vs 0.85
+		Counts:       []int{20},
+		CurrentFuel:  []float64{1.00},
+		OtherFuel:    []float64{1.30}, // drastically different StartMap must NOT distort w=0
+		EthanolPct:   6.7,
+		TargetLambda: []float64{0.85},
+		ClosedLoop:   []bool{false},
+		Smoothing:    1.0,
+	}
+	if resPump := CalculateFuelAdjustment(cfgPump); resPump.NewFuel[0] != 1.05 {
+		t.Errorf("E=6.7%% (w=0) NewFuel[0] = %v, want 1.05 (100%% BFuelCal.Map)", resPump.NewFuel[0])
+	}
+
+	// 2. At E = 15.7% -> w = (157 - 80) / (850 - 80) = 77 / 770 = 0.10:
 	// BFuelCal.Map = 1.00, BFuelCal.StartMap = 1.20
 	// Current blended fuel = 0.90 * 1.00 + 0.10 * 1.20 = 1.02
 	// Target Lambda = 0.85, Learned Lambda = 0.8925 (+5% lean -> correctionRatio = 1.05)
 	// Target blended fuel = 1.02 * 1.05 = 1.071
-	// BFuelCal.Map_new = (1.071 - 0.10 * 1.20) / 0.90 = (1.071 - 0.120) / 0.90 = 0.951 / 0.90 = 1.05667 -> 1.06
+	// BFuelCal.Map_new = (1.071 - 0.10 * 1.20) / 0.90 = 0.951 / 0.90 = 1.05667 -> 1.06
 	cfg := FuelAdjustmentConfig{
 		ZSeries:      "Lambda.External",
 		TargetSymbol: "BFuelCal.Map",
@@ -281,7 +306,7 @@ func TestCalculateFuelAdjustment_FlexFuelDeblend(t *testing.T) {
 		Counts:       []int{20},
 		CurrentFuel:  []float64{1.00},
 		OtherFuel:    []float64{1.20},
-		EthanolPct:   8.5, // w = 0.10
+		EthanolPct:   15.7, // w = 0.10 under 80..850
 		TargetLambda: []float64{0.85},
 		ClosedLoop:   []bool{false}, // open-loop cell
 		Smoothing:    1.0,
@@ -295,12 +320,11 @@ func TestCalculateFuelAdjustment_FlexFuelDeblend(t *testing.T) {
 		t.Errorf("expected de-blended fuel = 1.06, got %v", res.NewFuel[0])
 	}
 
-	// Test tuning BFuelCal.StartMap at E = 76.5% (w = 0.90):
+	// 3. Tuning BFuelCal.StartMap at E = 77.3% -> w = (773 - 80) / 770 = 0.90:
 	// Current BFuelCal.Map (OtherFuel) = 1.00, BFuelCal.StartMap (CurrentFuel) = 1.30
-	// Current blended fuel = (1 - 0.90)*1.00 + 0.90*1.30 = 0.10 + 1.17 = 1.27
-	// Target Lambda = 0.85, Learned Lambda = 0.8925 (+5% lean -> correctionRatio = 1.05)
+	// Current blended fuel = (1 - 0.90)*1.00 + 0.90*1.30 = 1.27
 	// Target blended fuel = 1.27 * 1.05 = 1.3335
-	// BFuelCal.StartMap_new = (1.3335 - 0.10 * 1.00) / 0.90 = 1.2335 / 0.90 = 1.3705 -> 1.37
+	// BFuelCal.StartMap_new = (1.3335 - 0.10 * 1.00) / 0.90 = 1.3705 -> 1.37
 	cfgStartMap := FuelAdjustmentConfig{
 		ZSeries:      "Lambda.External",
 		TargetSymbol: "BFuelCal.StartMap",
@@ -308,7 +332,7 @@ func TestCalculateFuelAdjustment_FlexFuelDeblend(t *testing.T) {
 		Counts:       []int{20},
 		CurrentFuel:  []float64{1.30},
 		OtherFuel:    []float64{1.00},
-		EthanolPct:   76.5, // w = 0.90
+		EthanolPct:   77.3, // w = 0.90 under 80..850
 		TargetLambda: []float64{0.85},
 		ClosedLoop:   []bool{false},
 		Smoothing:    1.0,
@@ -319,6 +343,35 @@ func TestCalculateFuelAdjustment_FlexFuelDeblend(t *testing.T) {
 	}
 	if resStartMap.NewFuel[0] != 1.37 {
 		t.Errorf("expected de-blended StartMap fuel = 1.37, got %v", resStartMap.NewFuel[0])
+	}
+
+	// 4. Custom binary calibration bounds (min=100, max=800 -> E=45% gives w=0.50)
+	if w := EthanolFuelBlendWeight(45.0, 100, 800); math.Abs(w-0.5) > 1e-9 {
+		t.Errorf("EthanolFuelBlendWeight(45%%, 100, 800) = %v, want 0.5", w)
+	}
+}
+
+func TestEU0DF25OLambdaMaxLoadBlend(t *testing.T) {
+	rpm := []float64{2400, 5060}
+	norm := []float64{630, 450}
+	e85 := []float64{1150, 570}
+
+	// <= 15% ethanol -> X_BlendLambda = 0 -> pure MaxLoadNormTab
+	lo := BlendedClosedLoopMaxLoad(rpm, rpm, norm, e85, 6.7, DefaultLambdaBlendEthSP, DefaultLambdaBlendTab)
+	if lo[0] != 630 || lo[1] != 450 {
+		t.Fatalf("E=6.7%% maxLoad = %v, want [630 450]", lo)
+	}
+
+	// 65% ethanol -> X_BlendLambda = 512/1024 = 0.5 -> exact midpoint
+	mid := BlendedClosedLoopMaxLoad(rpm, rpm, norm, e85, 65.0, DefaultLambdaBlendEthSP, DefaultLambdaBlendTab)
+	if math.Abs(mid[0]-890) > 1e-6 || math.Abs(mid[1]-510) > 1e-6 {
+		t.Fatalf("E=65%% maxLoad = %v, want [890 510]", mid)
+	}
+
+	// 85% ethanol -> X_BlendLambda = 1024/1024 = 1.0 -> pure MaxLoadE85Tab
+	hi := BlendedClosedLoopMaxLoad(rpm, rpm, norm, e85, 85.0, DefaultLambdaBlendEthSP, DefaultLambdaBlendTab)
+	if hi[0] != 1150 || hi[1] != 570 {
+		t.Fatalf("E=85%% maxLoad = %v, want [1150 570]", hi)
 	}
 }
 
@@ -597,15 +650,14 @@ func TestFuelAdjusterStandalone_MultiLogBothCLAndOL(t *testing.T) {
 	cols := len(fa.xAxis)
 	clIdx := 5*cols + 5
 	olIdx := 9*cols + 15
-	// With auto-detected E=6.7% (w=6.7/85), flex-fuel de-blending yields:
-	// CL (+6%): (1.06 - w*1.00)/(1-w) = 1.065 -> 1.07
-	if fa.result.NewFuel[clIdx] != 1.07 {
-		t.Errorf("CL cell [2400 RPM, 300 mg/c] = %.2f, want 1.07", fa.result.NewFuel[clIdx])
+	// With auto-detected E=6.7% (<= E85Cal.X_EthActMinFuel=8.0%), EU0DF25O blend weight w = 0.0
+	// (100% BFuelCal.Map): CL (+6%) -> 1.06, OL (+10%) -> 1.10.
+	if fa.result.NewFuel[clIdx] != 1.06 {
+		t.Errorf("CL cell [2400 RPM, 300 mg/c] = %.2f, want 1.06", fa.result.NewFuel[clIdx])
 	}
 	// OL at 3920 RPM, 900 mg/c: target lambda = 0.820, Lambda.External = 0.902 (+10%):
-	// (1.10 - w*1.00)/(1-w) = 1.109 -> 1.11
-	if fa.result.NewFuel[olIdx] != 1.11 {
-		t.Errorf("OL cell [3920 RPM, 900 mg/c] (Lambda.External) = %.2f, want 1.11", fa.result.NewFuel[olIdx])
+	if fa.result.NewFuel[olIdx] != 1.10 {
+		t.Errorf("OL cell [3920 RPM, 900 mg/c] (Lambda.External) = %.2f, want 1.10", fa.result.NewFuel[olIdx])
 	}
 
 	// Switch wideband column to DisplProt.LambdaScanner (0.820 == target 0.820 -> ratio 1.00 -> newFuel = 1.00)

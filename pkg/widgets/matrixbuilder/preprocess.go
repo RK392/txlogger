@@ -270,8 +270,11 @@ type InjectorModel struct {
 	BattCorrTab   []float64 // us
 	AirXSP        []float64 // mg/c
 	RpmYSP        []float64 // RPM
-	BFuelMap      []float64 // VE factor (row-major: r*cols + c)
+	BFuelMap      []float64 // Petrol VE factor BFuelCal.Map (row-major: r*cols + c)
+	E85FuelMap    []float64 // Optional E85 VE factor BFuelCal.StartMap (row-major: r*cols + c)
 	EthanolPct    float64
+	EthActMinFuel float64 // E85Cal.X_EthActMinFuel (0.1% units; 0 => DefaultEthActMinFuel = 80)
+	EthActMaxFuel float64 // E85Cal.X_EthActMaxFuel (0.1% units; 0 => DefaultEthActMaxFuel = 850)
 	AFRE00        float64 // E85Cal.AFR_E00 / 100 (0 => DefaultAFRE00 = 14.65)
 	AFRE85        float64 // E85Cal.AFR_E85 / 100 (0 => DefaultAFRE85 = 9.84)
 }
@@ -301,14 +304,54 @@ func (m *InjectorModel) DeadTime(volts float64) float64 {
 	return Lookup1D(m.BattCorrSP, m.BattCorrTab, NormalizeBatteryVoltage(volts))
 }
 
+// BlendedBFuel returns the effective T7 base fuel factor at (mafMgC, rpm),
+// blending BFuelCal.Map and BFuelCal.StartMap with EthanolFuelBlendWeight
+// (EU0DF25O 0x0003BE8C..0x0003EE52) when E85FuelMap is loaded.
+func (m *InjectorModel) BlendedBFuel(mafMgC, rpm float64) float64 {
+	bf := Lookup2D(m.AirXSP, m.RpmYSP, m.BFuelMap, mafMgC, rpm)
+	if len(m.E85FuelMap) == len(m.BFuelMap) && len(m.E85FuelMap) > 0 {
+		w := EthanolFuelBlendWeight(m.EthanolPct, m.EthActMinFuel, m.EthActMaxFuel)
+		if w > 0 {
+			e85 := Lookup2D(m.AirXSP, m.RpmYSP, m.E85FuelMap, mafMgC, rpm)
+			bf = bf + w*(e85-bf)
+		}
+	}
+	return bf
+}
+
 // PredictedBasePW computes expected base pulse width in microseconds:
 // DT(V) + (MAF * BF / AFR_stoich) * 1000 * (60 / IC).
 func (m *InjectorModel) PredictedBasePW(mafMgC, rpm, volts float64) float64 {
-	bf := Lookup2D(m.AirXSP, m.RpmYSP, m.BFuelMap, mafMgC, rpm)
+	return m.PredictedBasePWWithMulAdapt(mafMgC, rpm, volts, 1.0)
+}
+
+// PredictedBasePWWithMulAdapt computes expected base pulse width in microseconds
+// including Trionic 7's multiplicative fuel adaptation factor (applied to
+// m_FuelActual / t_InjBasic before adding BattCorrTab dead time).
+func (m *InjectorModel) PredictedBasePWWithMulAdapt(mafMgC, rpm, volts, mulFuelFactor float64) float64 {
+	if mulFuelFactor <= 0 {
+		mulFuelFactor = 1.0
+	}
+	bf := m.BlendedBFuel(mafMgC, rpm)
 	afrStoich := m.StoichAFR()
 	dt := m.DeadTime(volts)
-	fuelUg := (mafMgC * bf / afrStoich) * 1000.0
+	fuelUg := (mafMgC * bf / afrStoich) * 1000.0 * mulFuelFactor
 	return dt + fuelUg*(60.0/m.InjectorConst)
+}
+
+// MulFuelAdaptFactor converts logged Trionic 7 multiplicative fuel adaptation
+// into a fuel multiplier (1.0 = no trim).
+// In EU0DF25O ecusymbol definitions:
+//   - AdpFuelAdap.MulFuelAdapt has CF=1.0 (raw 0.01% units, e.g. 500 => +5.00% => 1.05).
+//   - AdpFuelProt.MulFuelAdapt has CF=0.01 (% units, e.g. 5.00 => +5.00% => 1.05).
+func MulFuelAdaptFactor(adapVal, protVal float64, hasAdap, hasProt bool) float64 {
+	if hasAdap && !math.IsNaN(adapVal) && !math.IsInf(adapVal, 0) {
+		return 1.0 + adapVal/10000.0
+	}
+	if hasProt && !math.IsNaN(protVal) && !math.IsInf(protVal, 0) {
+		return 1.0 + protVal/100.0
+	}
+	return 1.0
 }
 
 // ExtractEthanolPctFromLogs extracts the median ethanol percentage (0.0..85.0%)
@@ -518,6 +561,8 @@ func PreprocessAndBinFuelDataWithTarget(
 		tInj := firstSeries(f.Series, "BFuelProt.t_InjActual")
 		ignOff := firstSeries(f.Series, "IgnProt.fi_Offset")
 		uBatt := firstSeries(f.Series, "ActualIn.U_Batt", "In.U_Battery")
+		mulAdaptAdap := f.Series["AdpFuelAdap.MulFuelAdapt"]
+		mulAdaptProt := f.Series["AdpFuelProt.MulFuelAdapt"]
 		var lamExt []float64
 		if isOLSeries {
 			lamExt = zArr
@@ -553,6 +598,8 @@ func PreprocessAndBinFuelDataWithTarget(
 		// Precompute lockout masks in chronological order for this file.
 		fcutLockUntil := math.Inf(-1)
 		knkLockUntil := math.Inf(-1)
+		postKnockLockUntil := math.Inf(-1)
+		const postKnockLockoutSec = 0.75
 		prevKnk := make([]float64, len(knkCyl))
 		for k := range prevKnk {
 			prevKnk[k] = math.NaN()
@@ -565,12 +612,18 @@ func PreprocessAndBinFuelDataWithTarget(
 			t := times[i]
 			lbIdx = lookbackIndex(times, i, lbIdx, windowSec)
 
+			hasLamStatus := len(lamStatus) >= f.N && !math.IsNaN(lamStatus[i])
+			lamStat := 0
+			if hasLamStatus {
+				lamStat = int(math.Round(lamStatus[i]))
+			}
+
 			// Update FCut lockout state
 			inFCut := false
 			if len(fcut) >= f.N && !math.IsNaN(fcut[i]) && fcut[i] != 0 {
 				inFCut = true
 			}
-			if len(lamStatus) >= f.N && !math.IsNaN(lamStatus[i]) && lamStatus[i] == 10 {
+			if hasLamStatus && lamStat == 10 {
 				inFCut = true
 			}
 			if len(tInj) >= f.N && !math.IsNaN(tInj[i]) && tInj[i] <= 0 {
@@ -588,6 +641,20 @@ func PreprocessAndBinFuelDataWithTarget(
 						knkLockUntil = t + cfg.KnockCounterLockoutSec
 					}
 					prevKnk[k] = v
+				}
+			}
+
+			// Update 0.75 s post-knock lockout on Lambda.Status==4 (KnkFuel) or
+			// active knock retard (handles multiplexed IgnProt.fi_Offset and WOT
+			// Lambda.Status=3 overriding Lambda.Status=4).
+			if hasLamStatus && lamStat == 4 {
+				if until := t + postKnockLockoutSec; until > postKnockLockUntil {
+					postKnockLockUntil = until
+				}
+			}
+			if cfg.ExcludeKnockRetardOL && len(ignOff) >= f.N && !math.IsNaN(ignOff[i]) && ignOff[i] < cfg.KnockRetardThreshold {
+				if until := t + postKnockLockoutSec; until > postKnockLockUntil {
+					postKnockLockUntil = until
 				}
 			}
 
@@ -629,6 +696,28 @@ func PreprocessAndBinFuelDataWithTarget(
 			if inFCut || t <= fcutLockUntil {
 				out.Rejections.FCutRejected++
 				continue
+			}
+
+			// 1b. EU0DF25O Lambda.Status gates (0x00040196..0x0004027A):
+			// 4 = KnkFuel enrichment, 8 = Trans.ST_Active transient, 42 = Myrtilos.ExtraFuelFactor.
+			// Closed-loop cells require Lambda.Status == 0 (active closed-loop regulation).
+			if hasLamStatus {
+				switch lamStat {
+				case 4:
+					out.Rejections.KnockRejected++
+					continue
+				case 8:
+					out.Rejections.TransRejected++
+					continue
+				case 42:
+					out.Rejections.BasePWRejected++
+					continue
+				default:
+					if (isCL || isCLSeries) && lamStat != 0 {
+						out.Rejections.RangeRejected++
+						continue
+					}
+				}
 			}
 
 			// 2. Temperature & warmup gates
@@ -691,9 +780,9 @@ func PreprocessAndBinFuelDataWithTarget(
 				}
 			}
 
-			// 5. Open-loop knock retard, knock counter lockout, and base-PW deviation (±%)
+			// 5. Open-loop knock retard, 0.75s post-knock lockout, knock counter lockout, and base-PW deviation (±%)
 			if !isCL {
-				if cfg.ExcludeKnockRetardOL && len(ignOff) >= f.N && !math.IsNaN(ignOff[i]) && ignOff[i] < cfg.KnockRetardThreshold {
+				if cfg.ExcludeKnockRetardOL && ((len(ignOff) >= f.N && !math.IsNaN(ignOff[i]) && ignOff[i] < cfg.KnockRetardThreshold) || t <= postKnockLockUntil) {
 					out.Rejections.KnockRejected++
 					continue
 				}
@@ -702,7 +791,17 @@ func PreprocessAndBinFuelDataWithTarget(
 					continue
 				}
 				if inj.Valid() && cfg.MaxBasePWDeviationPct > 0 && len(tInj) >= f.N && !math.IsNaN(tInj[i]) && len(uBatt) >= f.N && !math.IsNaN(uBatt[i]) {
-					pred := inj.PredictedBasePW(xv, yv, uBatt[i])
+					hasAdap := len(mulAdaptAdap) >= f.N
+					hasProt := len(mulAdaptProt) >= f.N
+					var adapVal, protVal float64
+					if hasAdap {
+						adapVal = mulAdaptAdap[i]
+					}
+					if hasProt {
+						protVal = mulAdaptProt[i]
+					}
+					mulFactor := MulFuelAdaptFactor(adapVal, protVal, hasAdap, hasProt)
+					pred := inj.PredictedBasePWWithMulAdapt(xv, yv, uBatt[i], mulFactor)
 					if pred > 0 && math.Abs(tInj[i]-pred)/pred > cfg.MaxBasePWDeviationPct/100.0 {
 						out.Rejections.BasePWRejected++
 						continue
