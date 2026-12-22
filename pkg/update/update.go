@@ -6,6 +6,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -19,9 +22,16 @@ import (
 const (
 	p1 = "https://api"
 	p2 = ".github.com"
-	p3 = "/repos/roffe/txlogger"
+	p3 = "/repos/RK392/txlogger"
 	p4 = "/releases/latest"
+
+	repoReleasesURL = "https://github.com/RK392/txlogger/releases"
 )
+
+// BuildVersion may be injected at link time via -ldflags
+// "-X github.com/roffe/txlogger/pkg/update.BuildVersion=v2.2.4-rk.1" for
+// non-fyne-package builds (e.g. Linux / AppImage CI).
+var BuildVersion string
 
 type Release struct {
 	URL             string    `json:"url"`
@@ -99,47 +109,189 @@ type Assets struct {
 	BrowserDownloadURL string      `json:"browser_download_url"`
 }
 
+func normalizeVersion(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return "v0.0.0"
+	}
+	if !strings.HasPrefix(v, "v") {
+		return "v" + v
+	}
+	return v
+}
+
+// CurrentVersion returns the running release tag (with leading "v"), checking
+// Fyne custom metadata ("releaseTag" stamped by fyne package), link-time
+// BuildVersion, and finally FyneApp.toml Version.
+func CurrentVersion(a fyne.App) string {
+	if a != nil {
+		meta := a.Metadata()
+		if tag := strings.TrimSpace(meta.Custom["releaseTag"]); tag != "" {
+			return normalizeVersion(tag)
+		}
+		if strings.TrimSpace(BuildVersion) != "" {
+			return normalizeVersion(BuildVersion)
+		}
+		if strings.TrimSpace(meta.Version) != "" {
+			return normalizeVersion(meta.Version)
+		}
+	}
+	if strings.TrimSpace(BuildVersion) != "" {
+		return normalizeVersion(BuildVersion)
+	}
+	return "v0.0.0"
+}
+
+// splitForkVersion separates a fork tag like "v2.2.4-rk.3" into ("v2.2.4", 3, true).
+func splitForkVersion(v string) (base string, fork int, hasFork bool) {
+	v = normalizeVersion(v)
+	idx := strings.Index(v, "-rk.")
+	if idx <= 0 {
+		return v, 0, false
+	}
+	n, err := strconv.Atoi(v[idx+4:])
+	if err != nil || n < 0 {
+		return v, 0, false
+	}
+	return v[:idx], n, true
+}
+
+// CompareVersions compares two version strings using SemVer rules, treating
+// "-rk.<N>" fork tags as post-release increments on top of their upstream base
+// (so v2.2.4 < v2.2.4-rk.1 < v2.2.4-rk.2 < v2.2.4-rk.10 < v2.2.5 < v2.2.5-rk.1).
+func CompareVersions(a, b string) int {
+	baseA, forkA, hasForkA := splitForkVersion(a)
+	baseB, forkB, hasForkB := splitForkVersion(b)
+
+	if cmp := semver.Compare(baseA, baseB); cmp != 0 {
+		return cmp
+	}
+	switch {
+	case !hasForkA && !hasForkB:
+		return 0
+	case hasForkA && !hasForkB:
+		return 1
+	case !hasForkA && hasForkB:
+		return -1
+	case forkA < forkB:
+		return -1
+	case forkA > forkB:
+		return 1
+	default:
+		return 0
+	}
+}
+
+// CheckOnStartup checks for a newer release in the background without blocking
+// startup or showing dialogs when offline or already up to date.
+func CheckOnStartup(a fyne.App, mw fyne.Window) {
+	go func() {
+		latest, err := GetLatest()
+		if err != nil {
+			return
+		}
+		if CompareVersions(latest.TagName, CurrentVersion(a)) > 0 {
+			fyne.Do(func() {
+				showUpdateDialog(a, mw, latest)
+			})
+		}
+	}()
+}
+
 func UpdateCheck(a fyne.App, mw fyne.Window) {
 	latest, err := GetLatest()
 	if err != nil {
 		dialog.ShowError(err, mw)
 		return
 	}
-	latestVersion := latest.TagName
-	if semver.Compare(latestVersion, "v"+a.Metadata().Version) > 0 {
-		u, err := url.Parse("https://txlogger.com")
-		if err != nil {
-			panic(err)
-		}
-		link := widget.NewHyperlink("Get it at txlogger.com", u)
-		link.Alignment = fyne.TextAlignLeading
-		link.TextStyle = fyne.TextStyle{Bold: true}
-		content := container.NewVBox(
-			widget.NewLabel("Current version: v"+a.Metadata().Version),
-			widget.NewLabel("Latest version: "+latestVersion),
-			link,
-		)
-		if appImagePath() != "" {
-			content.Add(widget.NewButton("Update AppImage now", func() {
-				pd := dialog.NewCustomWithoutButtons("Updating", widget.NewLabel("Downloading "+latestVersion+"..."), mw)
-				pd.Show()
-				go func() {
-					err := selfUpdateAppImage(latest)
-					fyne.Do(func() {
-						pd.Hide()
-						if err != nil {
-							dialog.ShowError(err, mw)
-							return
-						}
-						dialog.ShowInformation("Updated", "Restart txlogger to run "+latestVersion, mw)
-					})
-				}()
-			}))
-		}
-		dialog.ShowCustom("Update available", "Close", content, mw)
+	current := CurrentVersion(a)
+	if CompareVersions(latest.TagName, current) > 0 {
+		showUpdateDialog(a, mw, latest)
 	} else {
-		dialog.ShowInformation("No update available", "You are running the latest version", mw)
+		dialog.ShowInformation("No update available", "You are running the latest version ("+current+")", mw)
 	}
+}
+
+func showUpdateDialog(a fyne.App, mw fyne.Window, latest *Release) {
+	current := CurrentVersion(a)
+	latestVersion := latest.TagName
+
+	releaseURL := strings.TrimSpace(latest.HTMLURL)
+	if releaseURL == "" {
+		releaseURL = repoReleasesURL
+	}
+	u, err := url.Parse(releaseURL)
+	if err != nil {
+		u, _ = url.Parse(repoReleasesURL)
+	}
+	link := widget.NewHyperlink("View release on GitHub", u)
+	link.Alignment = fyne.TextAlignLeading
+	link.TextStyle = fyne.TextStyle{Bold: true}
+	content := container.NewVBox(
+		widget.NewLabel("Current version: "+current),
+		widget.NewLabel("Latest version: "+latestVersion),
+		link,
+	)
+
+	var dlg dialog.Dialog
+	if appImagePath() != "" {
+		content.Add(widget.NewButton("Update AppImage now", func() {
+			pd := dialog.NewCustomWithoutButtons("Updating", widget.NewLabel("Downloading "+latestVersion+"..."), mw)
+			pd.Show()
+			go func() {
+				err := selfUpdateAppImage(latest)
+				fyne.Do(func() {
+					pd.Hide()
+					if err != nil {
+						dialog.ShowError(err, mw)
+						return
+					}
+					if dlg != nil {
+						dlg.Hide()
+					}
+					dialog.ShowInformation("Updated", "Restart txlogger to run "+latestVersion, mw)
+				})
+			}()
+		}))
+	} else if canSelfUpdateWindows(latest) {
+		btn := widget.NewButton("Download & Install Update", func() {
+			pd := dialog.NewCustomWithoutButtons("Updating", widget.NewLabel("Downloading "+latestVersion+"..."), mw)
+			pd.Show()
+			go func() {
+				mode, exePath, err := selfUpdateWindows(latest)
+				fyne.Do(func() {
+					pd.Hide()
+					if err != nil {
+						dialog.ShowError(err, mw)
+						return
+					}
+					if dlg != nil {
+						dlg.Hide()
+					}
+					if mode == windowsInstallNSIS {
+						a.Quit()
+						return
+					}
+					dialog.ShowConfirm(
+						"Update Installed",
+						"Updated txlogger to "+latestVersion+".\n\nRestart txlogger now to run the new version?",
+						func(restart bool) {
+							if restart {
+								_ = windowsScheduleRelaunch(os.Getpid(), exePath)
+								a.Quit()
+							}
+						},
+						mw,
+					)
+				})
+			}()
+		})
+		btn.Importance = widget.HighImportance
+		content.Add(btn)
+	}
+
+	dlg = dialog.NewCustom("Update available", "Close", content, mw)
+	dlg.Show()
 }
 
 func GetLatest() (*Release, error) {
@@ -157,7 +309,7 @@ func GetLatest() (*Release, error) {
 /*
 	func GetReleases() []*Release {
 		var releases []*Release
-		b, err := httpGetBody("https://api.github.com/repos/roffe/txlogger/releases")
+		b, err := httpGetBody("https://api.github.com/repos/RK392/txlogger/releases")
 		if err != nil {
 			return nil
 		}
@@ -189,5 +341,5 @@ func IsLatest(version string) (bool, string) {
 	}
 	//	log.Println("latest.TagName:", latest.TagName)
 	//	log.Println("current.Version:", version)
-	return semver.Compare(latest.TagName, version) <= 0, latest.TagName
+	return CompareVersions(latest.TagName, version) <= 0, latest.TagName
 }

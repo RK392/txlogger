@@ -5,7 +5,9 @@ param(
     [switch]$setup,
     [switch]$release,
     [switch]$wgpu,
-    [switch]$usegitsrc
+    [switch]$usegitsrc,
+    [string]$ReleaseTag = "",
+    [int]$BuildNumber = 0
 )
 
 if (-not ($j2534proxy -or $txlogger -or $setup -or $release)) {
@@ -31,7 +33,8 @@ $current_path = Get-Location
 if ($j2534proxy) {
     Write-Output "Building j2534proxy.exe"
     $version = (Select-String -Path FyneApp.toml -Pattern '^Version = "(.+)"').Matches[0].Groups[1].Value
-    go run github.com/tc-hib/go-winres@v0.3.3 simply --arch 386 --manifest cli --icon Icon.png --product-name txlogger --file-description "J2534 proxy for txlogger" --original-filename j2534proxy.exe --product-version $version --file-version $version --out j2534proxy\rsrc
+    $prodVersion = if ($ReleaseTag) { $ReleaseTag.TrimStart('v') } else { $version }
+    go run github.com/tc-hib/go-winres@v0.3.3 simply --arch 386 --manifest cli --icon Icon.png --product-name txlogger --file-description "J2534 proxy for txlogger" --original-filename j2534proxy.exe --product-version $prodVersion --file-version $version --out j2534proxy\rsrc
     $env:GOOS = "windows"
     $env:GOARCH = "386"
     go build -tags="j2534" -ldflags '-s -w' -o j2534proxy.exe .\j2534proxy
@@ -64,7 +67,14 @@ if ($txlogger) {
     $env:GOARCH = "amd64"
     $tags = "canlib,canusb,combi,ftdi,j2534,pcan,rcan"
     if ($wgpu) { $tags += ",wgpu" }
-    fyne package -tags="$tags" --release
+    $fyneArgs = @("package", "-tags=$tags", "--release")
+    if ($BuildNumber -gt 0) {
+        $fyneArgs += @("--appBuild", "$BuildNumber")
+    }
+    if ($ReleaseTag) {
+        $fyneArgs += @("--metadata", "releaseTag=$ReleaseTag")
+    }
+    & fyne @fyneArgs
 }
 
 if ($setup) {

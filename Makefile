@@ -23,8 +23,15 @@ clean:
 pkg/ota/firmware.bin: /home/roffe/Documents/PlatformIO/Projects/txbridge/.pio/build/esp32dev/firmware.bin
 	@cp $< $@
 
+LDFLAGS=-s -w
+ifdef RELEASE_TAG
+ifneq ($(RELEASE_TAG),)
+LDFLAGS+=-X github.com/roffe/txlogger/pkg/update.BuildVersion=$(RELEASE_TAG)
+endif
+endif
+
 txlogger:
-	go build -tags=$(BUILDTAGS) -ldflags '-s -w' -o txlogger .
+	go build -tags=$(BUILDTAGS) -ldflags '$(LDFLAGS)' -o txlogger .
 #	fyne build -tags=$(BUILDTAGS) .
 
 release:

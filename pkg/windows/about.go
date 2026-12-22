@@ -13,6 +13,7 @@ import (
 	"fyne.io/fyne/v2/theme"
 	"fyne.io/fyne/v2/widget"
 	"github.com/roffe/txlogger/pkg/assets"
+	"github.com/roffe/txlogger/pkg/update"
 	"github.com/roffe/txlogger/pkg/widgets/tappabletext"
 )
 
@@ -61,7 +62,7 @@ func Help() *container.AppTabs {
 						nil,
 						container.NewVBox(
 							widget.NewHyperlink("txlogger.com", tx),
-							widget.NewLabel("Version: "+fyne.CurrentApp().Metadata().Version+" Build: "+strconv.Itoa(fyne.CurrentApp().Metadata().Build)),
+							widget.NewLabel("Version: "+update.CurrentVersion(fyne.CurrentApp())+" Build: "+strconv.Itoa(fyne.CurrentApp().Metadata().Build)),
 							widget.NewLabel("Author: Joakim \"Roffe\" Karlsson"),
 						),
 					),
@@ -150,7 +151,7 @@ func (mw *MainWindow) about() *fyne.Container {
 	thnx := widget.NewLabel("Special thanks to")
 	thnx.TextStyle.Bold = true
 
-	versionString := tappabletext.New("Version: "+fyne.CurrentApp().Metadata().Version+" Build: "+strconv.Itoa(fyne.CurrentApp().Metadata().Build), 10, func() {
+	versionString := tappabletext.New("Version: "+update.CurrentVersion(fyne.CurrentApp())+" Build: "+strconv.Itoa(fyne.CurrentApp().Metadata().Build), 10, func() {
 		mw.app.Preferences().SetBool("enable_preview_features1337", true)
 		mw.previewFeatures = true
 		mw.SetMainMenu(mw.GetMenu(mw.selects.ecuSelect.Selected))

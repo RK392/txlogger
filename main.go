@@ -25,6 +25,7 @@ import (
 	"github.com/roffe/txlogger/pkg/presets"
 	"github.com/roffe/txlogger/pkg/theme"
 	"github.com/roffe/txlogger/pkg/tuningpack"
+	"github.com/roffe/txlogger/pkg/update"
 	"github.com/roffe/txlogger/pkg/widgets"
 	"github.com/roffe/txlogger/pkg/widgets/settings"
 	"github.com/roffe/txlogger/pkg/windows"
@@ -145,6 +146,9 @@ func main() {
 		return
 	}
 
+	// Clean up any leftover *.old backup files from a previous portable Windows self-update.
+	update.CleanupOldBinary()
+
 	// absolute path so -d (chdir) doesn't break the deferred remove
 	if crashLog, err := filepath.Abs("crash.log"); err == nil {
 		if f, err := os.Create(crashLog); err == nil {
@@ -206,7 +210,7 @@ func main() {
 
 	// log version info
 	metadata := tx.Metadata()
-	debug.Log(fmt.Sprintf("starting txlogger v%s build %d", metadata.Version, metadata.Build))
+	debug.Log(fmt.Sprintf("starting txlogger %s build %d", update.CurrentVersion(tx), metadata.Build))
 
 	// create main window
 	mw := windows.NewMainWindow(tx)

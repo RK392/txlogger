@@ -4,12 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-	"time"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/container"
@@ -211,25 +209,7 @@ func NewMainWindow(app fyne.App) *MainWindow {
 }
 
 func (mw *MainWindow) updateCheck() {
-	nextUpdateCheck := mw.app.Preferences().String("nextUpdateCheck")
-	if nextUpdateCheck == "" {
-		nextUpdateCheck = time.Now().Add(336 * time.Hour).String()
-		log.Println("nextUpdateCheck:", nextUpdateCheck)
-		mw.app.Preferences().SetString("nextUpdateCheck", nextUpdateCheck)
-
-	}
-	nextCheckTime, _ := time.Parse(time.RFC3339, nextUpdateCheck)
-	if time.Now().After(nextCheckTime) {
-		dialog.ShowConfirm("It's been a while", "Do you want to check for updates to txlogger?", func(b bool) {
-			if b {
-				update.UpdateCheck(mw.app, mw.Window)
-			}
-			if tt, err := time.Now().Add(336 * time.Hour).MarshalText(); err == nil {
-				log.Println("nextUpdateCheck:", string(tt))
-				mw.app.Preferences().SetString("nextUpdateCheck", string(tt))
-			}
-		}, mw.Window)
-	}
+	update.CheckOnStartup(mw.app, mw.Window)
 }
 
 // startJ2534Proxy launches the 32-bit J2534 helper next to the executable

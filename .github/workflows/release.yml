@@ -12,6 +12,7 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-latest
+    if: ${{ !contains(github.ref_name, '-rk.') }}
     steps:
     - uses: actions/checkout@v6.0.2
     - name: Set up Go
@@ -24,9 +25,9 @@ jobs:
     - name: Get Go dependencies
       run: go get .
     - name: Build txlogger
-      run: make txlogger
+      run: make txlogger RELEASE_TAG=${{ github.ref_type == 'tag' && github.ref_name || '' }}
     - name: Build AppImage
-      run: make appimage
+      run: make appimage RELEASE_TAG=${{ github.ref_type == 'tag' && github.ref_name || '' }}
     - name: Archive
       run: 7z a txlogger_ubuntu_x64.7z txlogger
     - name: Release
@@ -41,6 +42,7 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    if: ${{ !contains(github.ref_name, '-rk.') }}
     steps:
     - uses: actions/checkout@v6.0.2
       with:
@@ -81,8 +83,9 @@ jobs:
 
     - name: Build
       run: |
-        $env:PATH += ";D:\a\txlogger\txlogger\llvm-mingw\bin"
-        .\build.ps1 -j2534proxy -txlogger -setup
+        $env:PATH += ";$env:GITHUB_WORKSPACE\llvm-mingw\bin;D:\a\txlogger\txlogger\llvm-mingw\bin"
+        $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "" }
+        .\build.ps1 -j2534proxy -txlogger -setup -ReleaseTag "$tag"
 
     - name: Creating Zip
       run: 7z a txlogger.zip txlogger.exe j2534proxy.exe .\debug.bat C:\Progra~2\Kvaser\Canlib\bin_x64\canlib32.dll .\vcpkg\packages\libusb_x64-windows\bin\libusb-1.0.dll .\dist\canusbdrv64.dll

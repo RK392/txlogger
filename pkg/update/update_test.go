@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -20,8 +21,8 @@ import (
 )
 
 const (
-	latestURL   = "https://api.github.com/repos/roffe/txlogger/releases/latest"
-	downloadURL = "https://github.com/roffe/txlogger/releases/download/v1.2.0/txlogger-x86_64.AppImage"
+	latestURL   = "https://api.github.com/repos/RK392/txlogger/releases/latest"
+	downloadURL = "https://github.com/RK392/txlogger/releases/download/v1.2.0/txlogger-x86_64.AppImage"
 )
 
 // releaseJSON is a trimmed GitHub "latest release" reply for tag.
@@ -29,12 +30,12 @@ func releaseJSON(tag string) string {
 	return fmt.Sprintf(`{
   "tag_name": %q,
   "name": "txlogger %s",
-  "html_url": "https://github.com/roffe/txlogger/releases/tag/%s",
+  "html_url": "https://github.com/RK392/txlogger/releases/tag/%s",
   "prerelease": false,
   "published_at": "2025-06-01T12:00:00Z",
-  "author": {"login": "roffe", "id": 1},
+  "author": {"login": "RK392", "id": 1},
   "assets": [
-    {"name": "txlogger.zip", "size": 10, "browser_download_url": "https://github.com/roffe/txlogger/releases/download/%s/txlogger.zip"},
+    {"name": "txlogger.zip", "size": 10, "browser_download_url": "https://github.com/RK392/txlogger/releases/download/%s/txlogger.zip"},
     {"name": "txlogger-x86_64.AppImage", "size": 20, "browser_download_url": %q}
   ]
 }`, tag, tag, tag, tag, downloadURL)
@@ -106,7 +107,7 @@ func TestGetLatest(t *testing.T) {
 	if got := gh.requested(); len(got) != 1 || got[0] != latestURL {
 		t.Errorf("requested %v, want [%s]", got, latestURL)
 	}
-	if rel.TagName != "v1.2.0" || rel.Author.Login != "roffe" || rel.Prerelease {
+	if rel.TagName != "v1.2.0" || rel.Author.Login != "RK392" || rel.Prerelease {
 		t.Errorf("release = tag %q author %q prerelease %v", rel.TagName, rel.Author.Login, rel.Prerelease)
 	}
 	if !rel.PublishedAt.Equal(time.Date(2025, 6, 1, 12, 0, 0, 0, time.UTC)) {
@@ -248,8 +249,10 @@ func TestSelfUpdateAppImage(t *testing.T) {
 	if err != nil || string(b) != "new image" {
 		t.Errorf("target = %q, %v; want new image", b, err)
 	}
-	if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o755 {
-		t.Errorf("target mode = %v, %v; want 0755", fi.Mode(), err)
+	if runtime.GOOS != "windows" {
+		if fi, err := os.Stat(target); err != nil || fi.Mode().Perm() != 0o755 {
+			t.Errorf("target mode = %v, %v; want 0755", fi.Mode(), err)
+		}
 	}
 	assertOnly(t, filepath.Dir(target), filepath.Base(target))
 }
@@ -463,10 +466,14 @@ func findButton(w fyne.Window, text string) *widget.Button {
 }
 
 // UpdateCheck shows the current and latest versions with a link to
-// txlogger.com when a newer release exists, and offers no in-place update
-// outside an AppImage.
+// GitHub Releases when a newer release exists, and offers no in-place update
+// outside an AppImage or Windows.
 func TestUpdateCheckNewer(t *testing.T) {
 	t.Setenv("APPIMAGE", "")
+	origWin := isWindowsPlatform
+	isWindowsPlatform = func() bool { return false }
+	t.Cleanup(func() { isWindowsPlatform = origWin })
+
 	a, w := startApp(t, "1.1.0")
 	serveFake(t, github("v1.2.0", nil, http.StatusOK))
 
@@ -476,7 +483,7 @@ func TestUpdateCheckNewer(t *testing.T) {
 		"Update available",
 		"Current version: v1.1.0",
 		"Latest version: v1.2.0",
-		"Get it at txlogger.com <https://txlogger.com>",
+		"View release on GitHub <https://github.com/RK392/txlogger/releases/tag/v1.2.0>",
 		"[Close]",
 	} {
 		if !strings.Contains(got, want) {
