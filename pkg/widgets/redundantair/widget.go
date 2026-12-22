@@ -33,6 +33,11 @@ type Updater interface {
 	Log(msg string)
 }
 
+type logDirProvider interface {
+	OpenLogDir() string
+	RememberLogDir(path string)
+}
+
 // Widget is the standalone interactive window widget for calibrating
 // MAFCal.m_RedundantAirMap. It is completely independent of FuelAdjusterWidget.
 type Widget struct {
@@ -424,7 +429,16 @@ func (w *Widget) refreshLogsSummary() {
 }
 
 func (w *Widget) openLogDialog() {
-	widgets.SelectFiles(func(readers []fyne.URIReadCloser) {
+	dir := ""
+	if p, ok := w.updater.(logDirProvider); ok {
+		dir = p.OpenLogDir()
+	}
+	widgets.SelectFilesInDir(dir, func(readers []fyne.URIReadCloser) {
+		if len(readers) > 0 {
+			if p, ok := w.updater.(logDirProvider); ok {
+				p.RememberLogDir(readers[0].URI().Path())
+			}
+		}
 		var c fyne.Canvas
 		if app := fyne.CurrentApp(); app != nil && app.Driver() != nil {
 			c = app.Driver().CanvasForObject(w)

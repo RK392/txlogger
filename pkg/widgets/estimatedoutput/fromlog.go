@@ -385,8 +385,15 @@ func (w *Widget) loadLog() {
 		w.logInfo.SetText("no log signals defined for " + w.cfg.ECU)
 		return
 	}
-	widgets.SelectFile(func(r fyne.URIReadCloser) {
+	dir := ""
+	if w.cfg.LogDir != nil {
+		dir = w.cfg.LogDir()
+	}
+	widgets.SelectFileInDir(dir, func(r fyne.URIReadCloser) {
 		defer r.Close()
+		if w.cfg.OnLogDir != nil {
+			w.cfg.OnLogDir(r.URI().Path())
+		}
 		lf, err := logfile.Open(r.URI().Name(), r)
 		var pulls []*logPull
 		if err == nil {

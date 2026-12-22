@@ -146,11 +146,13 @@ func NewMainWindow(app fyne.App) *MainWindow {
 	}
 
 	mw.symbolList = symbollist.NewViewer(&symbollist.ViewerConfig{
-		App:    app,
-		Window: mw.Window,
-		ECU:    func() string { return mw.selects.ecuSelect.Selected },
-		Log:    mw.Log,
-		Error:  mw.Error,
+		App:         app,
+		Window:      mw.Window,
+		ECU:         func() string { return mw.selects.ecuSelect.Selected },
+		Log:         mw.Log,
+		Error:       mw.Error,
+		PresetDir:   mw.presetDir,
+		OnPresetDir: mw.rememberPresetDir,
 	})
 
 	mw.setupMenu()

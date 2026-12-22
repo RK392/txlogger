@@ -21,7 +21,9 @@ const (
 )
 
 type Config struct {
-	ECU string
+	ECU      string
+	LogDir   func() string
+	OnLogDir func(string)
 }
 
 // camFields is the editable spec of one cam, with its own template list.

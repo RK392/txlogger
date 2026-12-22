@@ -110,12 +110,14 @@ func (mw *MainWindow) setupMenu() {
 			cb := func(r fyne.URIReadCloser) {
 				defer r.Close()
 				filename := r.URI().Path()
+				mw.rememberDialogDir(settings.PrefsDialogDirOpenAS2, filename)
 				mw.Log("Opening AS2 file " + filename)
 				if err := mw.LoadAS2File(filename); err != nil {
 					mw.Error(err)
 				}
 			}
-			widgets.SelectFile(cb, "AS2 file", "as2")
+			dir := mw.dialogDir(settings.PrefsDialogDirOpenAS2, defaultBinDir)
+			widgets.SelectFileInDir(dir, cb, "AS2 file", "as2")
 		}),
 	)
 
@@ -247,7 +249,9 @@ func (mw *MainWindow) setupMenu() {
 					return
 				}
 				inner := multiwindow.NewInnerWindowWithIcon("Canflasher", canflasher.New(&canflasher.Config{
-					CSW: mw.settings,
+					CSW:      mw.settings,
+					BinDir:   mw.openBinDir,
+					OnBinDir: mw.rememberOpenBinDir,
 				}), canflasherIcon)
 				mw.wm.Add(inner)
 				inner.Resize(fyne.NewSize(450, 250))
@@ -276,6 +280,8 @@ func (mw *MainWindow) openEstimatedOutput() {
 		ECU:        ecu,
 		GetFW:      func() symbol.FirmwareFile { return mw.fw },
 		Colorblind: mw.settings.GetColorBlindMode(),
+		LogDir:     mw.openLogDir,
+		OnLogDir:   mw.rememberOpenLogDir,
 	})
 	inner := multiwindow.NewInnerWindowWithIcon(title, eo, theme.InfoIcon())
 	mw.wm.Add(inner)
@@ -291,9 +297,18 @@ func (mw *MainWindow) openBDMTool() {
 	ui := bdm.New(&bdm.Config{
 		Window: mw.Window,
 		OpenFile: func(ext string, fn func(string)) {
-			widgets.SelectFile(func(r fyne.URIReadCloser) { r.Close(); fn(r.URI().Path()) }, ext[1:]+" file", ext[1:])
+			widgets.SelectFileInDir(mw.openBinDir(), func(r fyne.URIReadCloser) {
+				defer r.Close()
+				mw.rememberOpenBinDir(r.URI().Path())
+				fn(r.URI().Path())
+			}, ext[1:]+" file", ext[1:])
 		},
-		SaveFile: func(name, ext string, fn func(string)) { widgets.SaveFile(fn, ext[1:]+" file", ext[1:], name) },
+		SaveFile: func(name, ext string, fn func(string)) {
+			widgets.SaveFileInDir(mw.openBinDir(), func(dst string) {
+				mw.rememberOpenBinDir(dst)
+				fn(dst)
+			}, ext[1:]+" file", ext[1:], name)
+		},
 		OnExit:   func() { inner.Close() },
 	})
 	// File duplicates the panel buttons, so only Firmware and Help go in the bar.
@@ -361,7 +376,9 @@ func (mw *MainWindow) openCamTiming() {
 		return
 	}
 	inner := multiwindow.NewInnerWindowWithIcon(title, camtiming.New(&camtiming.Config{
-		ECU: mw.selects.ecuSelect.Selected,
+		ECU:      mw.selects.ecuSelect.Selected,
+		LogDir:   mw.openLogDir,
+		OnLogDir: mw.rememberOpenLogDir,
 	}), theme.SettingsIcon())
 	mw.wm.Add(inner)
 	inner.Resize(fyne.NewSize(980, 620))
@@ -409,7 +426,10 @@ func (mw *MainWindow) openSeedKey() {
 		mw.wm.Raise(w)
 		return
 	}
-	inner := multiwindow.NewInnerWindowWithIcon("T7 Seed/Key patcher", seedkey.New(), theme.SearchReplaceIcon())
+	inner := multiwindow.NewInnerWindowWithIcon("T7 Seed/Key patcher", seedkey.NewWithConfig(&seedkey.Config{
+		BinDir:   mw.openBinDir,
+		OnBinDir: mw.rememberOpenBinDir,
+	}), theme.SearchReplaceIcon())
 	mw.wm.Add(inner)
 	inner.Resize(fyne.NewSize(560, 300))
 }
@@ -1321,6 +1341,8 @@ func (mw *MainWindow) openBoostTuner() {
 		Save:         save,
 		MeshRenderer: mw.settings.GetMeshRenderer(),
 		Colorblind:   mw.settings.GetColorBlindMode(),
+		LogDir:       mw.openLogDir,
+		OnLogDir:     mw.rememberOpenLogDir,
 	})
 	inner := multiwindow.NewInnerWindowWithIcon("Boost Auto-Tuner", bt, theme.GridIcon())
 	mw.wm.Add(inner)
@@ -1385,6 +1407,14 @@ func (u *mainWindowFuelUpdater) Log(msg string) {
 	u.mw.Log(msg)
 }
 
+func (u *mainWindowFuelUpdater) OpenLogDir() string {
+	return u.mw.openLogDir()
+}
+
+func (u *mainWindowFuelUpdater) RememberLogDir(path string) {
+	u.mw.rememberOpenLogDir(path)
+}
+
 func (u *mainWindowFuelUpdater) GetSymbolFloat64s(symbolName string) ([]float64, error) {
 	if u.mw.fw == nil {
 		return nil, fmt.Errorf("no binary loaded")
@@ -1430,6 +1460,8 @@ func (mw *MainWindow) openMatrixBuilder() {
 	}
 	mb := matrixbuilder.New(mw.settings.GetMeshRenderer())
 	mb.Maps = mw.mapAxes
+	mb.LogDir = mw.openLogDir
+	mb.OnLogDir = mw.rememberOpenLogDir
 	updater := &mainWindowFuelUpdater{mw: mw}
 	mb.SetFuelUpdater(updater)
 	mb.SetOnUpdateFuelMap(func(m *matrixbuilder.MatrixBuilder) {

@@ -106,8 +106,31 @@ func parseHex16(s string) (uint16, error) {
 	return uint16(v), err
 }
 
+// Config carries optional directory callbacks for the seed/key patcher dialogs.
+type Config struct {
+	BinDir   func() string
+	OnBinDir func(string)
+}
+
 // New builds the T7 Seed/Key patcher widget.
 func New() fyne.CanvasObject {
+	return NewWithConfig(nil)
+}
+
+// NewWithConfig builds the T7 Seed/Key patcher widget with optional dialog
+// directory callbacks.
+func NewWithConfig(cfg *Config) fyne.CanvasObject {
+	binDir := func() string {
+		if cfg != nil && cfg.BinDir != nil {
+			return cfg.BinDir()
+		}
+		return ""
+	}
+	rememberBinDir := func(path string) {
+		if cfg != nil && cfg.OnBinDir != nil {
+			cfg.OnBinDir(path)
+		}
+	}
 	var (
 		data   []byte // unpatched, as loaded
 		offset int
@@ -140,8 +163,9 @@ func New() fyne.CanvasObject {
 	})
 
 	openBtn := widget.NewButtonWithIcon("Open binary…", theme.DocumentIcon(), func() {
-		widgets.SelectFile(func(r fyne.URIReadCloser) {
+		widgets.SelectFileInDir(binDir(), func(r fyne.URIReadCloser) {
 			defer r.Close()
+			rememberBinDir(r.URI().Path())
 			b, err := io.ReadAll(r)
 			if err != nil {
 				info.SetText("read error: " + err.Error())
@@ -177,7 +201,8 @@ func New() fyne.CanvasObject {
 			info.SetText("bad SUB value")
 			return
 		}
-		widgets.SaveFile(func(dst string) {
+		widgets.SaveFileInDir(binDir(), func(dst string) {
+			rememberBinDir(dst)
 			cp := make([]byte, len(data))
 			copy(cp, data)
 			if err := SavePatched(dst, cp, offset, xor, sub); err != nil {

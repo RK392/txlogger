@@ -113,8 +113,15 @@ func (v *veTab) load() {
 			"temperature in the log; %q does not log all three.", v.w.cfg.ECU))
 		return
 	}
-	widgets.SelectFile(func(r fyne.URIReadCloser) {
+	dir := ""
+	if v.w.cfg.LogDir != nil {
+		dir = v.w.cfg.LogDir()
+	}
+	widgets.SelectFileInDir(dir, func(r fyne.URIReadCloser) {
 		defer r.Close()
+		if v.w.cfg.OnLogDir != nil {
+			v.w.cfg.OnLogDir(r.URI().Path())
+		}
 		lf, err := logfile.Open(r.URI().Name(), r)
 		var samples []veSample
 		if err == nil {

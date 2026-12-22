@@ -305,6 +305,16 @@ func (sw *Widget) applySettingsDir(dir string) {
 	}
 }
 
+func (sw *Widget) clearOpenLogDialogDirIfWithin(oldLogPath string) {
+	if oldLogPath == "" {
+		return
+	}
+	p := prefs()
+	if saved := strings.TrimSpace(p.String(PrefsDialogDirOpenLog)); saved != "" && pathWithinDir(oldLogPath, saved) {
+		p.SetString(PrefsDialogDirOpenLog, "")
+	}
+}
+
 func pathWithinDir(base, target string) bool {
 	rel, err := filepath.Rel(filepath.Clean(base), filepath.Clean(target))
 	if err != nil {

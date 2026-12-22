@@ -138,6 +138,8 @@ type MatrixBuilder struct {
 	// fuelUpdater and callback for adjusting BFuelCal.Map
 	fuelUpdater     FuelUpdater
 	OnUpdateFuelMap func(mb *MatrixBuilder)
+	LogDir          func() string
+	OnLogDir        func(string)
 	tuningSettings  TuningSettings
 
 	content fyne.CanvasObject
@@ -1336,7 +1338,14 @@ func (mb *MatrixBuilder) buildLogSection() fyne.CanvasObject {
 // Parsing runs off the UI goroutine behind a progress modal, then the parsed
 // series are merged on the UI goroutine.
 func (mb *MatrixBuilder) openLogDialog() {
-	widgets.SelectFiles(func(readers []fyne.URIReadCloser) {
+	dir := ""
+	if mb.LogDir != nil {
+		dir = mb.LogDir()
+	}
+	widgets.SelectFilesInDir(dir, func(readers []fyne.URIReadCloser) {
+		if mb.OnLogDir != nil && len(readers) > 0 {
+			mb.OnLogDir(readers[0].URI().Path())
+		}
 		c := fyne.CurrentApp().Driver().CanvasForObject(mb)
 		if c == nil {
 			if wins := fyne.CurrentApp().Driver().AllWindows(); len(wins) > 0 {

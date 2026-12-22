@@ -55,6 +55,10 @@ func SelectFileInDir(_ string, callback func(r fyne.URIReadCloser), desc string,
 
 // SelectFiles picks a single file, the Android picker has no multi-select.
 func SelectFiles(callback func(rc []fyne.URIReadCloser), desc string, exts ...string) {
+	SelectFilesInDir("", callback, desc, exts...)
+}
+
+func SelectFilesInDir(_ string, callback func(rc []fyne.URIReadCloser), desc string, exts ...string) {
 	SelectFile(func(r fyne.URIReadCloser) { callback([]fyne.URIReadCloser{r}) }, desc, exts...)
 }
 
@@ -72,7 +76,11 @@ func SelectFolder(callback func(str string)) {
 	SelectFolderWithTitle("Select log folder", callback)
 }
 
-func SelectFolderWithTitle(_ string, callback func(str string)) {
+func SelectFolderWithTitle(title string, callback func(str string)) {
+	SelectFolderInDir("", title, callback)
+}
+
+func SelectFolderInDir(_, _ string, callback func(str string)) {
 	dialog.ShowError(errors.New("selecting folders is not supported on Android yet"), mainWindow())
 }
 

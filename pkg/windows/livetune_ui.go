@@ -69,7 +69,8 @@ func (mw *MainWindow) openLiveTune() {
 		},
 		OnSaveShadow: func(s *livetune.Session) {
 			defaultDst := tuningpack.DefaultPatchedFilename(mw.filename, time.Now())
-			widgets.SaveFile(func(dst string) {
+			widgets.SaveFileInDir(mw.openBinDir(), func(dst string) {
+				mw.rememberOpenBinDir(dst)
 				if err := s.SaveShadowBin(dst); err != nil {
 					mw.Error(err)
 					return

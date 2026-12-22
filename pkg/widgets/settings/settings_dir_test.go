@@ -62,6 +62,8 @@ func TestSettingsDirChangeAndReset(t *testing.T) {
 	// while custom dirs outside the settings folder are preserved.
 	outsideDir := filepath.Join(t.TempDir(), "external-bins")
 	a.Preferences().SetString(PrefsDialogDirOpenBin, filepath.Join(custom, "bins"))
+	a.Preferences().SetString(PrefsDialogDirOpenAS2, filepath.Join(custom, "bins"))
+	a.Preferences().SetString(PrefsDialogDirPreset, custom)
 	a.Preferences().SetString(PrefsDialogDirCompareBin, outsideDir)
 
 	// A custom log folder override is preserved when changing settings folder.
@@ -86,7 +88,25 @@ func TestSettingsDirChangeAndReset(t *testing.T) {
 	if got := a.Preferences().String(PrefsDialogDirOpenBin); got != "" {
 		t.Fatalf("PrefsDialogDirOpenBin = %q, want cleared after settings dir change", got)
 	}
+	if got := a.Preferences().String(PrefsDialogDirOpenAS2); got != "" {
+		t.Fatalf("PrefsDialogDirOpenAS2 = %q, want cleared after settings dir change", got)
+	}
+	if got := a.Preferences().String(PrefsDialogDirPreset); got != "" {
+		t.Fatalf("PrefsDialogDirPreset = %q, want cleared after settings dir change", got)
+	}
 	if got := a.Preferences().String(PrefsDialogDirCompareBin); got != outsideDir {
 		t.Fatalf("PrefsDialogDirCompareBin = %q, want %q preserved", got, outsideDir)
+	}
+
+	// Changing the log folder clears PrefsDialogDirOpenLog only when it pointed inside the old log folder.
+	a.Preferences().SetString(PrefsDialogDirOpenLog, customLogs)
+	sw.clearOpenLogDialogDirIfWithin(customLogs)
+	if got := a.Preferences().String(PrefsDialogDirOpenLog); got != "" {
+		t.Fatalf("PrefsDialogDirOpenLog = %q, want cleared after log folder change", got)
+	}
+	a.Preferences().SetString(PrefsDialogDirOpenLog, outsideDir)
+	sw.clearOpenLogDialogDirIfWithin(customLogs)
+	if got := a.Preferences().String(PrefsDialogDirOpenLog); got != outsideDir {
+		t.Fatalf("PrefsDialogDirOpenLog = %q, want %q preserved when outside old log folder", got, outsideDir)
 	}
 }

@@ -66,6 +66,8 @@ type Config struct {
 
 	MeshRenderer meshgrid.RenderBackend
 	Colorblind   colors.ColorBlindMode
+	LogDir       func() string
+	OnLogDir     func(string)
 }
 
 // channel is a logical signal the tuner needs, with the candidate series names to
@@ -262,7 +264,14 @@ func (bt *BoostTuner) missingChannels() []string {
 // --- log loading (mirrors the matrix builder's pipeline) ---
 
 func (bt *BoostTuner) openLogDialog() {
-	widgets.SelectFiles(func(readers []fyne.URIReadCloser) {
+	dir := ""
+	if bt.cfg.LogDir != nil {
+		dir = bt.cfg.LogDir()
+	}
+	widgets.SelectFilesInDir(dir, func(readers []fyne.URIReadCloser) {
+		if bt.cfg.OnLogDir != nil && len(readers) > 0 {
+			bt.cfg.OnLogDir(readers[0].URI().Path())
+		}
 		c := fyne.CurrentApp().Driver().CanvasForObject(bt)
 		if c == nil {
 			if wins := fyne.CurrentApp().Driver().AllWindows(); len(wins) > 0 {

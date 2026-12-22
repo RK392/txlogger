@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"path/filepath"
+	"strings"
 
 	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/storage"
@@ -57,13 +59,26 @@ func pick(op string, o browse.Options) ([]string, bool) {
 	return paths, true
 }
 
+func cleanDialogDir(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	return filepath.Clean(dir)
+}
+
 func SelectFolder(callback func(str string)) {
 	SelectFolderWithTitle("Select log folder", callback)
 }
 
 func SelectFolderWithTitle(title string, callback func(str string)) {
+	SelectFolderInDir("", title, callback)
+}
+
+func SelectFolderInDir(dir, title string, callback func(str string)) {
+	dir = cleanDialogDir(dir)
 	go func() {
-		paths, ok := pick(opFolder, browse.Options{Title: title})
+		paths, ok := pick(opFolder, browse.Options{Title: title, Dir: dir})
 		if !ok {
 			return
 		}
@@ -78,6 +93,7 @@ func SelectFile(callback func(r fyne.URIReadCloser), desc string, exts ...string
 }
 
 func SelectFileInDir(dir string, callback func(r fyne.URIReadCloser), desc string, exts ...string) {
+	dir = cleanDialogDir(dir)
 	go func() {
 		paths, ok := pick(opOpenFile, browse.Options{Title: "Open " + desc, Dir: dir, Filters: []browse.Filter{{Name: desc, Extensions: exts}}})
 		if !ok {
@@ -94,8 +110,13 @@ func SelectFileInDir(dir string, callback func(r fyne.URIReadCloser), desc strin
 }
 
 func SelectFiles(callback func(rc []fyne.URIReadCloser), desc string, exts ...string) {
+	SelectFilesInDir("", callback, desc, exts...)
+}
+
+func SelectFilesInDir(dir string, callback func(rc []fyne.URIReadCloser), desc string, exts ...string) {
+	dir = cleanDialogDir(dir)
 	go func() {
-		filenames, ok := pick(opOpenFiles, browse.Options{Title: "Open " + desc, Filters: []browse.Filter{{Name: desc, Extensions: exts}}})
+		filenames, ok := pick(opOpenFiles, browse.Options{Title: "Open " + desc, Dir: dir, Filters: []browse.Filter{{Name: desc, Extensions: exts}}})
 		if !ok {
 			return
 		}
@@ -123,6 +144,7 @@ func SaveFile(callback func(str string), desc, ext, name string) {
 
 // SaveFileInDir asks for a file to save to, starting in dir, with name as the suggested file name.
 func SaveFileInDir(dir string, callback func(str string), desc, ext, name string) {
+	dir = cleanDialogDir(dir)
 	go func() {
 		paths, ok := pick(opSaveFile, browse.Options{Title: "Save " + desc, Dir: dir, Name: name, Filters: []browse.Filter{{Name: desc, Extensions: []string{ext}}}})
 		if !ok {

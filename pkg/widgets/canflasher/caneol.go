@@ -24,7 +24,9 @@ type eolFlasher interface {
 // three PI-area fields the tester owns, then erase + program + end-of-procedure
 // in one unbroken session.
 func (t *CanFlasherWidget) ecuEOL() {
-	widgets.SelectFile(func(r fyne.URIReadCloser) {
+	widgets.SelectFileInDir(t.binDir(), func(r fyne.URIReadCloser) {
+		defer r.Close()
+		t.rememberBinDir(r.URI().Path())
 		raw, err := os.ReadFile(r.URI().Path())
 		if err != nil {
 			t.log(err.Error())

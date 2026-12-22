@@ -31,11 +31,13 @@ const (
 
 // ViewerConfig wires the Viewer to its surroundings.
 type ViewerConfig struct {
-	App    fyne.App
-	Window fyne.Window   // parent for dialogs
-	ECU    func() string // currently selected ECU, used for per-ECU preset prefs
-	Log    func(string)
-	Error  func(error)
+	App         fyne.App
+	Window      fyne.Window   // parent for dialogs
+	ECU         func() string // currently selected ECU, used for per-ECU preset prefs
+	Log         func(string)
+	Error       func(error)
+	PresetDir   func() string
+	OnPresetDir func(string)
 }
 
 // Viewer is the complete symbol list UI: symbol search/add/sync on top,
@@ -272,9 +274,23 @@ func (v *Viewer) newPreset() {
 	v.cfg.Window.Canvas().Focus(presetName)
 }
 
+func (v *Viewer) presetDir() string {
+	if v.cfg != nil && v.cfg.PresetDir != nil {
+		return v.cfg.PresetDir()
+	}
+	return ""
+}
+
+func (v *Viewer) rememberPresetDir(path string) {
+	if v.cfg != nil && v.cfg.OnPresetDir != nil {
+		v.cfg.OnPresetDir(path)
+	}
+}
+
 func (v *Viewer) importPreset() {
-	widgets.SelectFile(func(r fyne.URIReadCloser) {
+	widgets.SelectFileInDir(v.presetDir(), func(r fyne.URIReadCloser) {
 		defer r.Close()
+		v.rememberPresetDir(r.URI().Path())
 		if err := v.LoadPreset(r); err != nil {
 			v.cfg.Error(err)
 			return
@@ -284,10 +300,11 @@ func (v *Viewer) importPreset() {
 }
 
 func (v *Viewer) exportPreset() {
-	widgets.SaveFile(func(filename string) {
+	widgets.SaveFileInDir(v.presetDir(), func(filename string) {
 		if !strings.HasSuffix(filename, ".txp") {
 			filename += ".txp"
 		}
+		v.rememberPresetDir(filename)
 		if err := v.ExportPreset(filename); err != nil {
 			v.cfg.Error(err)
 			return

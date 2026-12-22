@@ -22,6 +22,8 @@ const (
 	PrefsDialogDirOpenLog       = "dialogDir.openLog"
 	PrefsDialogDirExportSnap    = "dialogDir.exportSnapshot"
 	PrefsDialogDirImportSnap    = "dialogDir.importSnapshot"
+	PrefsDialogDirOpenAS2       = "dialogDir.openAS2"
+	PrefsDialogDirPreset        = "dialogDir.preset"
 )
 
 var dialogDirPrefKeys = []string{
@@ -30,6 +32,8 @@ var dialogDirPrefKeys = []string{
 	PrefsDialogDirOpenLog,
 	PrefsDialogDirExportSnap,
 	PrefsDialogDirImportSnap,
+	PrefsDialogDirOpenAS2,
+	PrefsDialogDirPreset,
 }
 
 // --- typed preference descriptors ------------------------------------------

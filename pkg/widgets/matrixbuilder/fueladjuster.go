@@ -779,6 +779,11 @@ type FuelUpdater interface {
 	Log(msg string)
 }
 
+type logDirProvider interface {
+	OpenLogDir() string
+	RememberLogDir(path string)
+}
+
 const (
 	sourceModeBoth = "Both (CL + OL)"
 	sourceModeCL   = "Closed-Loop (Lambda.LambdaInt)"
@@ -1028,7 +1033,21 @@ func (fa *FuelAdjusterWidget) refreshLogsSummary() {
 }
 
 func (fa *FuelAdjusterWidget) openLogDialog() {
-	widgets.SelectFiles(func(readers []fyne.URIReadCloser) {
+	dir := ""
+	if p, ok := fa.updater.(logDirProvider); ok {
+		dir = p.OpenLogDir()
+	} else if fa.mb != nil && fa.mb.LogDir != nil {
+		dir = fa.mb.LogDir()
+	}
+	widgets.SelectFilesInDir(dir, func(readers []fyne.URIReadCloser) {
+		if len(readers) > 0 {
+			firstPath := readers[0].URI().Path()
+			if p, ok := fa.updater.(logDirProvider); ok {
+				p.RememberLogDir(firstPath)
+			} else if fa.mb != nil && fa.mb.OnLogDir != nil {
+				fa.mb.OnLogDir(firstPath)
+			}
+		}
 		var c fyne.Canvas
 		if app := fyne.CurrentApp(); app != nil && app.Driver() != nil {
 			c = app.Driver().CanvasForObject(fa)

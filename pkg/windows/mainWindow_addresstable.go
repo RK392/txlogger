@@ -30,8 +30,9 @@ func (mw *MainWindow) importAddressTable() {
 		mw.Error(errors.New("import address table is only implemented for Trionic 7"))
 		return
 	}
-	widgets.SelectFile(func(r fyne.URIReadCloser) {
+	widgets.SelectFileInDir(mw.openBinDir(), func(r fyne.URIReadCloser) {
 		defer r.Close()
+		mw.rememberOpenBinDir(r.URI().Path())
 		donor, err := io.ReadAll(r)
 		if err != nil {
 			mw.Error(err)
@@ -42,10 +43,11 @@ func (mw *MainWindow) importAddressTable() {
 			return
 		}
 		mw.Log(fmt.Sprintf("imported address table from %s: %d symbols", filepath.Base(r.URI().Path()), len(t7.Symbols())))
-		widgets.SaveFile(func(filename string) {
+		widgets.SaveFileInDir(mw.openBinDir(), func(filename string) {
 			if !strings.HasSuffix(strings.ToLower(filename), ".bin") {
 				filename += ".bin"
 			}
+			mw.rememberOpenBinDir(filename)
 			if err := os.WriteFile(filename, t7.Bytes(), 0o644); err != nil {
 				mw.Error(err)
 				return

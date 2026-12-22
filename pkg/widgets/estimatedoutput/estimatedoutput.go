@@ -21,6 +21,8 @@ type Config struct {
 	ECU        string
 	GetFW      func() symbol.FirmwareFile
 	Colorblind colors.ColorBlindMode
+	LogDir     func() string
+	OnLogDir   func(string)
 }
 
 type Widget struct {

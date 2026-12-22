@@ -52,6 +52,14 @@ func (u *mainWindowRedundantAirUpdater) ApplyMap(zData []float64) error {
 	return nil
 }
 
+func (u *mainWindowRedundantAirUpdater) OpenLogDir() string {
+	return u.mw.openLogDir()
+}
+
+func (u *mainWindowRedundantAirUpdater) RememberLogDir(path string) {
+	u.mw.rememberOpenLogDir(path)
+}
+
 func (u *mainWindowRedundantAirUpdater) ExportPatchDir() string {
 	return u.mw.dialogDir(settings.PrefsDialogDirExportSnap, defaultSnapshotsDir)
 }

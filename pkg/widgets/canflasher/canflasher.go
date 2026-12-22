@@ -61,7 +61,22 @@ type CanFlasherWidget struct {
 }
 
 type Config struct {
-	CSW *settings.Widget
+	CSW      *settings.Widget
+	BinDir   func() string
+	OnBinDir func(string)
+}
+
+func (t *CanFlasherWidget) binDir() string {
+	if t.cfg != nil && t.cfg.BinDir != nil {
+		return t.cfg.BinDir()
+	}
+	return ""
+}
+
+func (t *CanFlasherWidget) rememberBinDir(path string) {
+	if t.cfg != nil && t.cfg.OnBinDir != nil {
+		t.cfg.OnBinDir(path)
+	}
 }
 
 func New(cfg *Config) *CanFlasherWidget {
@@ -149,7 +164,8 @@ func (t *CanFlasherWidget) CreateRenderer() fyne.WidgetRenderer {
 	t.infoBTN = widget.NewButton("Info", t.ecuInfo) // t.ecuInfo)
 	// t.dtcBTN = widget.NewButton("Read DTC", nil)   //t.readDTC)
 	t.dumpBTN = widget.NewButton("Dump", func() {
-		widgets.SaveFile(func(filename string) {
+		widgets.SaveFileInDir(t.binDir(), func(filename string) {
+			t.rememberBinDir(filename)
 			t.ecuDump(filename)
 		}, "Binary file", "bin", "")
 	})
@@ -160,14 +176,18 @@ func (t *CanFlasherWidget) CreateRenderer() fyne.WidgetRenderer {
 				if !confirm {
 					return
 				}
-				widgets.SelectFile(func(r fyne.URIReadCloser) {
+				widgets.SelectFileInDir(t.binDir(), func(r fyne.URIReadCloser) {
+					defer r.Close()
+					t.rememberBinDir(r.URI().Path())
 					t.ecuFlash(r.URI().Path())
 				}, "Binary file", "bin")
 			}, fyne.CurrentApp().Driver().AllWindows()[0])
 			return
 		}
 
-		widgets.SelectFile(func(r fyne.URIReadCloser) {
+		widgets.SelectFileInDir(t.binDir(), func(r fyne.URIReadCloser) {
+			defer r.Close()
+			t.rememberBinDir(r.URI().Path())
 			t.ecuFlash(r.URI().Path())
 		}, "Binary file", "bin")
 	})
@@ -187,7 +207,9 @@ func (t *CanFlasherWidget) CreateRenderer() fyne.WidgetRenderer {
 	})
 
 	t.recoveryBTN = widget.NewButton("Recovery", func() {
-		widgets.SelectFile(func(r fyne.URIReadCloser) {
+		widgets.SelectFileInDir(t.binDir(), func(r fyne.URIReadCloser) {
+			defer r.Close()
+			t.rememberBinDir(r.URI().Path())
 			t.ecuRecover(r.URI().Path())
 		}, "Binary file", "bin")
 	})

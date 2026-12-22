@@ -40,7 +40,7 @@ func (sw *Widget) generalTab() *container.TabItem {
 			sw.applySettingsDir("")
 		}),
 		widget.NewButtonWithIcon("Browse", theme.FileIcon(), func() {
-			widgets.SelectFolderWithTitle("Select settings folder", func(dir string) {
+			widgets.SelectFolderInDir(sw.settingsDir.Text, "Select settings folder", func(dir string) {
 				sw.applySettingsDir(dir)
 			})
 		}),
@@ -117,17 +117,21 @@ func (sw *Widget) canTab() *container.TabItem {
 func (sw *Widget) loggingTab() *container.TabItem {
 	logFolderButtons := container.NewGridWithColumns(2,
 		widget.NewButtonWithIcon("Reset", theme.ContentClearIcon(), func() {
+			oldLogPath := sw.GetLogPath()
 			prefLogPath.set("")
 			logPath, err := common.GetLogPath()
 			if err != nil {
 				fyne.LogError("Could not get log path", err)
 			}
 			sw.logPath.SetText(logPath)
+			sw.clearOpenLogDialogDirIfWithin(oldLogPath)
 		}),
 		widget.NewButtonWithIcon("Browse", theme.FileIcon(), func() {
-			widgets.SelectFolder(func(dir string) {
+			widgets.SelectFolderInDir(sw.GetLogPath(), "Select log folder", func(dir string) {
+				oldLogPath := sw.GetLogPath()
 				sw.logPath.SetText(dir)
 				prefLogPath.set(dir)
+				sw.clearOpenLogDialogDirIfWithin(oldLogPath)
 			})
 		}),
 	)
