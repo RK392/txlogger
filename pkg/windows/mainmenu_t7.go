@@ -32,6 +32,7 @@ func (mw *MainWindow) t7Menu() []MenuItem {
 			{Name: "AreaCal.Table"},
 			{Name: "Ethanol adaption value", Data: "E85.X_EthAct_Tech2"},
 			{Name: "MAFCal.m_RedundantAirMap"},
+			{Name: "Adjust MAFCal.m_RedundantAirMap...", Func: mw.openRedundantAirAdjuster},
 			{Name: "TCompCal.EnrFacE85Tab"},
 			{Name: "TCompCal.EnrFacTab"},
 			{Name: "VIOSMAFCal.FreqSP"},

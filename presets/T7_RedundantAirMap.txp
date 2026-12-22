@@ -1,0 +1,158 @@
+[
+  {
+    "Name": "ActualIn.n_Engine",
+    "Number": 3461,
+    "SramOffset": 0,
+    "Address": 15788902,
+    "Length": 2,
+    "Mask": 0,
+    "Type": 33,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  },
+  {
+    "Name": "Out.X_AccPedal",
+    "Number": 3671,
+    "SramOffset": 0,
+    "Address": 15789338,
+    "Length": 2,
+    "Mask": 0,
+    "Type": 33,
+    "ExtendedType": 0,
+    "Correctionfactor": 0.1,
+    "Unit": "%"
+  },
+  {
+    "Name": "MAFProt.LoadPointer",
+    "Number": 509,
+    "SramOffset": 0,
+    "Address": 15775846,
+    "Length": 2,
+    "Mask": 0,
+    "Type": 34,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  },
+  {
+    "Name": "MAF.m_AirInlet",
+    "Number": 452,
+    "SramOffset": 0,
+    "Address": 15775884,
+    "Length": 2,
+    "Mask": 0,
+    "Type": 32,
+    "ExtendedType": 0,
+    "Correctionfactor": 1,
+    "Unit": "Mg/c"
+  },
+  {
+    "Name": "MAF.m_AirFromp_AirInlet",
+    "Number": 458,
+    "SramOffset": 0,
+    "Address": 15775896,
+    "Length": 2,
+    "Mask": 0,
+    "Type": 32,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  },
+  {
+    "Name": "ActualIn.p_AirInlet",
+    "Number": 3471,
+    "SramOffset": 0,
+    "Address": 15788924,
+    "Length": 2,
+    "Mask": 0,
+    "Type": 33,
+    "ExtendedType": 0,
+    "Correctionfactor": 0.001
+  },
+  {
+    "Name": "ActualIn.T_Engine",
+    "Number": 3468,
+    "SramOffset": 0,
+    "Address": 15788918,
+    "Length": 2,
+    "Mask": 0,
+    "Type": 33,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  },
+  {
+    "Name": "ActualIn.T_AirInlet",
+    "Number": 3469,
+    "SramOffset": 0,
+    "Address": 15788920,
+    "Length": 2,
+    "Mask": 0,
+    "Type": 33,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  },
+  {
+    "Name": "Purge.m_AirPrg",
+    "Number": 2707,
+    "SramOffset": 0,
+    "Address": 15787172,
+    "Length": 2,
+    "Mask": 0,
+    "Type": 33,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  },
+  {
+    "Name": "FCut.CutStatus",
+    "Number": 2477,
+    "SramOffset": 0,
+    "Address": 15786733,
+    "Length": 1,
+    "Mask": 0,
+    "Type": 36,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  },
+  {
+    "Name": "Trans.ST_Active",
+    "Number": 2860,
+    "SramOffset": 0,
+    "Address": 15787304,
+    "Length": 1,
+    "Mask": 0,
+    "Type": 36,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  },
+  {
+    "Name": "Out.CMD_Bypass",
+    "Number": 3652,
+    "SramOffset": 0,
+    "Address": 15789315,
+    "Length": 1,
+    "Mask": 0,
+    "Type": 36,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  },
+  {
+    "Name": "Fault.Q_AirInlet",
+    "Number": 3552,
+    "SramOffset": 0,
+    "Address": 15789192,
+    "Length": 1,
+    "Mask": 0,
+    "Type": 36,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  },
+  {
+    "Name": "Fault.p_AirInlet",
+    "Number": 3558,
+    "SramOffset": 0,
+    "Address": 15789198,
+    "Length": 1,
+    "Mask": 0,
+    "Type": 36,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  }
+]
