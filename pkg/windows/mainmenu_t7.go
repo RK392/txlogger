@@ -84,6 +84,7 @@ func (mw *MainWindow) t7Menu() []MenuItem {
 			{Name: "Adjust BFuelCal.Map...", Func: func() { mw.openFuelAdjuster(nil) }},
 			{Name: "Startup / E85 VE map", Data: "BFuelCal.StartMap", Region: "LambdaCal.MaxLoadE85Tab"},
 			{Name: "Gas VE map", Data: "BFuelCal.GasMap"},
+			{Name: "Exhaust temperature map", Data: "ExhaustCal.T_Lambda1Map"},
 			{Name: "Enrichment factor during starting", Data: "StartCal.EnrFacTab"},
 			{Name: "Enrichment factor during starting E85", Data: "StartCal.EnrFacE85Tab"},
 			{Name: "Enable cloosed loop regulation", Data: "LambdaCal.ST_Enable"},
@@ -99,6 +100,7 @@ func (mw *MainWindow) t7Menu() []MenuItem {
 			{Name: "Ignition Start", Data: "IgnStartCal.fi_StartMap"},
 			{Name: "Knock pull map", Data: "IgnKnkCal.IndexMap"},
 			{Name: "Max knock pull", Data: "KnkFuelCal.fi_MapMaxOff"},
+			{Name: "Knock sound reduction", Data: "KnkSoundRedCal.fi_OffsMap"},
 		}},
 		{Name: "Boost", Children: []MenuItem{
 			{Name: "Boost regulation overview", Data: "BoostCal.RegMap|BoostCal.PMap|BoostCal.IMap|BoostCal.DMap"},
@@ -111,6 +113,7 @@ func (mw *MainWindow) t7Menu() []MenuItem {
 		}},
 		{Name: "Knock", Children: []MenuItem{
 			{Name: "Knock enrichment", Data: "KnkFuelCal.EnrichmentMap"},
+			{Name: "Knock enrichment max offset", Data: "KnkFuelCal.fi_MapMaxOffset"},
 			{Name: "Knock sensitivity", Data: "KnkDetCal.RefFactorMap"},
 		}},
 		{Name: "Limiters", Children: []MenuItem{

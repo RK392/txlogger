@@ -53,3 +53,38 @@ func TestGridGeometry(t *testing.T) {
 		t.Fatalf("hit test got c%d r%d, want c2 r1", x, y)
 	}
 }
+
+func TestSetAxesAndName(t *testing.T) {
+	test.NewTempApp(t)
+	mv, err := New(&Config{
+		Name:       "BFuelCal.Map",
+		XData:      []float64{900, 1050, 1300},
+		YData:      []float64{2400, 5060},
+		ZData:      []float64{1.10, 1.15, 1.25, 1.20, 1.30, 1.40},
+		XPrecision: 0,
+		YPrecision: 0,
+		ZPrecision: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := test.NewTempWindow(t, mv)
+	w.Resize(fyne.NewSize(400, 300))
+
+	if mv.Name() != "BFuelCal.Map" {
+		t.Fatalf("Name() = %q, want BFuelCal.Map", mv.Name())
+	}
+	if err := mv.SetAxes([]float64{900, 1050, 1400}, []float64{2500, 5200}); err != nil {
+		t.Fatalf("SetAxes: %v", err)
+	}
+	if mv.xAxisTexts[2].Text != "1400" {
+		t.Errorf("X axis label[2] = %q, want 1400", mv.xAxisTexts[2].Text)
+	}
+	// Y axis is rendered top-to-bottom (row 1 at index 0, row 0 at index 1).
+	if mv.yAxisTexts[0].Text != "5200" || mv.yAxisTexts[1].Text != "2500" {
+		t.Errorf("Y axis labels = [%q, %q], want [5200, 2500]", mv.yAxisTexts[0].Text, mv.yAxisTexts[1].Text)
+	}
+	if err := mv.SetAxes([]float64{1, 2}, nil); err == nil {
+		t.Errorf("expected length mismatch error from SetAxes")
+	}
+}

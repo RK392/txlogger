@@ -1476,10 +1476,12 @@ func (mw *MainWindow) openFuelAdjuster(mb *matrixbuilder.MatrixBuilder) {
 	inner.Resize(fyne.NewSize(1050, 750).Min(mw.wm.Size()))
 }
 
-// openRescaler opens (or raises) the map rescaler for a single map. It reads the
-// map and its X/Y axes from the loaded binary, lets the user edit the axis
-// support points, resamples the surface onto them, and writes the result back
-// through a save closure that takes a one-time .bak before the first write.
+// openRescaler opens (or raises) the map rescaler for a map and all sibling
+// maps that share its X or Y axis. It reads the map, its axes, and any shared-axis
+// siblings from the loaded binary, lets the user edit the axis support points,
+// resample or linearly extrapolate the surfaces onto them, and writes the result
+// back atomically through a save closure that takes a one-time .bak before the
+// first write.
 func (mw *MainWindow) openRescaler(typ symbol.ECUType, mapName string) {
 	if mw.fw == nil {
 		mw.Error(fmt.Errorf("no binary loaded"))
@@ -1500,16 +1502,24 @@ func (mw *MainWindow) openRescaler(typ symbol.ECUType, mapName string) {
 		return
 	}
 
+	xAxisName := ""
 	xData := []float64{0}
 	xPrecision := 0
+	var xMin, xMax float64
+	hasXBounds := false
 	if symX != nil {
+		xAxisName = axis.X
 		xData = symX.Float64s()
 		xPrecision = symbol.GetPrecision(symX.Correctionfactor)
+		xMin, xMax, hasXBounds = rescaler.SymbolEngineeringBounds(symX)
 	}
+	yMin, yMax, hasYBounds := rescaler.SymbolEngineeringBounds(symY)
+	zMin, zMax, hasZBounds := rescaler.SymbolEngineeringBounds(symZ)
+	siblings := rescaler.DiscoverSiblings(typ, mw.fw, axis.Z, xAxisName, axis.Y)
 
 	cfg := &rescaler.Config{
 		Name:       axis.Z,
-		XLabel:     axis.X,
+		XLabel:     xAxisName,
 		YLabel:     axis.Y,
 		ZLabel:     axis.Z,
 		XData:      xData,
@@ -1518,16 +1528,24 @@ func (mw *MainWindow) openRescaler(typ symbol.ECUType, mapName string) {
 		XPrecision: xPrecision,
 		YPrecision: symbol.GetPrecision(symY.Correctionfactor),
 		ZPrecision: symbol.GetPrecision(symZ.Correctionfactor),
-		Apply: func(newX, newY, newZ []float64) error {
-			if symX != nil {
-				if err := symX.SetData(symX.EncodeFloat64s(newX)); err != nil {
-					return err
-				}
-			}
-			if err := symY.SetData(symY.EncodeFloat64s(newY)); err != nil {
-				return err
-			}
-			if err := symZ.SetData(symZ.EncodeFloat64s(newZ)); err != nil {
+		HasBounds:  hasZBounds,
+		MinVal:     zMin,
+		MaxVal:     zMax,
+		HasXBounds: hasXBounds,
+		XMinVal:    xMin,
+		XMaxVal:    xMax,
+		HasYBounds: hasYBounds,
+		YMinVal:    yMin,
+		YMaxVal:    yMax,
+		Siblings:   siblings,
+		ApplyWithSiblings: func(newX, newY, newZ []float64, sibResults []rescaler.SiblingResult) error {
+			updatedMaps, err := rescaler.ApplyRescaleToFirmware(
+				mw.fw,
+				xAxisName, axis.Y, axis.Z,
+				newX, newY, newZ,
+				sibResults,
+			)
+			if err != nil {
 				return err
 			}
 			if mw.filename != "" {
@@ -1536,18 +1554,77 @@ func (mw *MainWindow) openRescaler(typ symbol.ECUType, mapName string) {
 						_ = os.WriteFile(bak, orig, 0o644)
 					}
 				}
+				if err := mw.fw.Save(mw.filename); err != nil {
+					return err
+				}
 			}
-			if err := mw.fw.Save(mw.filename); err != nil {
-				return err
-			}
-			mw.Log("Rescaled and saved " + axis.Z)
+			mw.refreshOpenMapViewers(typ, xAxisName, axis.Y, updatedMaps)
+			mw.Log("Rescaled and saved " + strings.Join(updatedMaps, ", "))
 			return nil
 		},
 	}
 
 	inner := multiwindow.NewInnerWindowWithIcon(winName, rescaler.New(cfg), theme.GridIcon())
 	mw.wm.Add(inner)
-	inner.Resize(fyne.NewSize(900, 720))
+	height := float32(720)
+	if len(siblings) > 0 {
+		height = 840
+	}
+	inner.Resize(fyne.NewSize(960, height).Min(mw.wm.Size()))
+}
+
+// refreshOpenMapViewers updates any open MapViewer windows whose map values or
+// X/Y axes were modified in mw.fw (including viewers nested inside multi-map
+// overview windows).
+func (mw *MainWindow) refreshOpenMapViewers(typ symbol.ECUType, xAxisName, yAxisName string, updatedMaps []string) {
+	if mw.wm == nil || mw.fw == nil {
+		return
+	}
+	updatedSet := make(map[string]bool, len(updatedMaps))
+	for _, name := range updatedMaps {
+		updatedSet[name] = true
+	}
+	var walk func(obj fyne.CanvasObject)
+	walk = func(obj fyne.CanvasObject) {
+		if obj == nil {
+			return
+		}
+		if mv, ok := obj.(*mapviewer.MapViewer); ok {
+			name := mv.Name()
+			if name == "" {
+				return
+			}
+			info := symbol.GetInfo(typ, name)
+			axisChanged := (xAxisName != "" && (info.X == xAxisName || info.Y == xAxisName)) ||
+				(yAxisName != "" && (info.Y == yAxisName || info.X == yAxisName))
+			if updatedSet[name] || axisChanged {
+				var newX, newY []float64
+				if info.X != "" {
+					if sx := mw.fw.GetByName(info.X); sx != nil {
+						newX = sx.Float64s()
+					}
+				}
+				if info.Y != "" {
+					if sy := mw.fw.GetByName(info.Y); sy != nil {
+						newY = sy.Float64s()
+					}
+				}
+				_ = mv.SetAxes(newX, newY)
+				if sz := mw.fw.GetByName(name); sz != nil {
+					_ = mv.SetZData(sz.Float64s())
+				}
+			}
+			return
+		}
+		if c, ok := obj.(*fyne.Container); ok {
+			for _, child := range c.Objects {
+				walk(child)
+			}
+		}
+	}
+	for _, w := range mw.wm.Windows() {
+		walk(w.Content())
+	}
 }
 
 // regKonMatRPMAxis is the rpm axis of the 31-row Reg_kon_mat!: 2500 rpm plus

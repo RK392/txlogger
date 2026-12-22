@@ -406,6 +406,48 @@ func (mv *MapViewer) SetZData(zData []float64) error {
 	return nil
 }
 
+// Name returns the map symbol name displayed by this viewer.
+func (mv *MapViewer) Name() string {
+	if mv.cfg == nil {
+		return ""
+	}
+	return mv.cfg.Name
+}
+
+// SetAxes updates the displayed X and/or Y axis breakpoints in place when
+// their lengths match the viewer's grid dimensions.
+func (mv *MapViewer) SetAxes(xData, yData []float64) error {
+	if xData != nil && len(xData) != mv.numColumns {
+		return fmt.Errorf("MapViewer SetAxes X len mismatch %d != %d", len(xData), mv.numColumns)
+	}
+	if yData != nil && len(yData) != mv.numRows {
+		return fmt.Errorf("MapViewer SetAxes Y len mismatch %d != %d", len(yData), mv.numRows)
+	}
+	mv.xyMu.Lock()
+	if xData != nil {
+		mv.cfg.XData = append([]float64(nil), xData...)
+	}
+	if yData != nil {
+		mv.cfg.YData = append([]float64(nil), yData...)
+	}
+	mv.xyMu.Unlock()
+
+	if xData != nil && len(mv.xAxisTexts) == len(xData) {
+		for i, v := range xData {
+			mv.xAxisTexts[i].Text = strconv.FormatFloat(v, 'f', mv.cfg.XPrecision, 64)
+			mv.xAxisTexts[i].Refresh()
+		}
+	}
+	if yData != nil && len(mv.yAxisTexts) == len(yData) {
+		for i := 0; i < mv.numRows; i++ {
+			rowIdx := mv.numRows - 1 - i
+			mv.yAxisTexts[i].Text = strconv.FormatFloat(yData[rowIdx], 'f', mv.cfg.YPrecision, 64)
+			mv.yAxisTexts[i].Refresh()
+		}
+	}
+	return nil
+}
+
 // SetZPrecision updates the decimal precision for displaying Z values.
 func (mv *MapViewer) SetZPrecision(p int) {
 	mv.cfg.ZPrecision = p

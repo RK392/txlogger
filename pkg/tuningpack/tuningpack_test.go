@@ -500,3 +500,72 @@ func TestExportSnapshotIncludesFlashBackedAdapAndExcludesRuntimeRAM(t *testing.T
 		t.Fatal("ExportBinSnapshot(all) missing DisplAdap.AD_ScannerSP")
 	}
 }
+
+func TestCoreTuningPrefixesCoversAllSharedAxisCalibrationMaps(t *testing.T) {
+	fw := newFakeT7FW()
+
+	addMap := func(name string, addr uint32, typ uint8, cf float64, vals []float64) {
+		sym := &symbol.Symbol{
+			Name:             name,
+			Address:          addr,
+			Type:             typ,
+			Correctionfactor: cf,
+		}
+		enc := sym.EncodeFloat64s(vals)
+		sym.Length = uint16(len(enc))
+		_ = sym.SetData(enc)
+		fw.Add(sym)
+	}
+
+	// Shared-axis calibration consumers on BFuelCal.AirXSP, IgnNormCal.m_AirXSP,
+	// IgnKnkCal.m_AirXSP, BoostCal.SetLoadXSP, and InjAnglCal.AirXSP.
+	expectedCore := []string{
+		"BFuelCal.Map",
+		"BFuelCal.StartMap",
+		"BFuelCal.GasMap",
+		"ExhaustCal.T_Lambda1Map",
+		"IgnNormCal.Map",
+		"IgnE85Cal.fi_AbsMap",
+		"IgnNormCal.GasMap",
+		"KnkSoundRedCal.fi_OffsMap",
+		"IgnKnkCal.IndexMap",
+		"KnkFuelCal.EnrichmentMap",
+		"KnkFuelCal.fi_MapMaxOffset",
+		"BoostCal.RegMap",
+		"InjAnglCal.Map",
+	}
+
+	addr := uint32(0x11000)
+	for _, name := range expectedCore {
+		if fw.GetByName(name) != nil {
+			continue
+		}
+		addMap(name, addr, symbol.SIGNED|symbol.KONST, 1.0, []float64{10, 20, 30, 40})
+		addr += 0x40
+	}
+
+	// Live adaptation arrays must stay excluded from Core Tuning Maps snapshots.
+	addMap("MyrtilosAdap.WBLambda_FFMap", 0x15000, 0x61, 1.0, []float64{1024, 1024, 1024, 1024})
+	addMap("MyrtilosAdap.WBLambda_FeedbackMap", 0x15040, 0x61, 0.001, []float64{1, 1, 1, 1})
+
+	snapCore, err := ExportBinSnapshot(symbol.ECU_T7, fw, "eu0d_test.bin", fw.Bytes(), FilterCoreTuningMaps)
+	if err != nil {
+		t.Fatalf("ExportBinSnapshot(core): %v", err)
+	}
+
+	exported := make(map[string]bool, len(snapCore.Symbols))
+	for _, s := range snapCore.Symbols {
+		exported[s.Name] = true
+	}
+
+	for _, name := range expectedCore {
+		if !exported[name] {
+			t.Errorf("FilterCoreTuningMaps missing shared-axis calibration map %s", name)
+		}
+	}
+	for _, excluded := range []string{"IdleCal.n_EngNomDrive", "MyrtilosAdap.WBLambda_FFMap", "MyrtilosAdap.WBLambda_FeedbackMap"} {
+		if exported[excluded] {
+			t.Errorf("FilterCoreTuningMaps should exclude %s", excluded)
+		}
+	}
+}
