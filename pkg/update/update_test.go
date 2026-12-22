@@ -495,6 +495,38 @@ func TestUpdateCheckNewer(t *testing.T) {
 	}
 }
 
+// UpdateCheck renders release notes markdown from Release.Body in the update
+// dialog when present.
+func TestUpdateCheckShowsReleaseNotes(t *testing.T) {
+	t.Setenv("APPIMAGE", "")
+	origWin := isWindowsPlatform
+	isWindowsPlatform = func() bool { return false }
+	t.Cleanup(func() { isWindowsPlatform = origWin })
+
+	a, w := startApp(t, "1.1.0")
+	serveFake(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{
+  "tag_name": "v1.2.0",
+  "name": "txlogger v1.2.0",
+  "html_url": "https://github.com/RK392/txlogger/releases/tag/v1.2.0",
+  "body": "### What changed\n\n- Added Windows self-update support\n- Fixed dialog folder memory",
+  "assets": []
+}`)
+	})
+
+	UpdateCheck(a, w)
+	got := overlayTexts(w)
+	for _, want := range []string{
+		"What changed",
+		"Added Windows self-update support",
+		"Fixed dialog folder memory",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("dialog missing release note %q; got:\n%s", want, got)
+		}
+	}
+}
+
 // UpdateCheck says so when the running version is the latest or newer.
 func TestUpdateCheckUpToDate(t *testing.T) {
 	for _, version := range []string{"1.2.0", "1.3.0"} {

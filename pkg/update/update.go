@@ -233,6 +233,15 @@ func showUpdateDialog(a fyne.App, mw fyne.Window, latest *Release) {
 		link,
 	)
 
+	if notes := strings.TrimSpace(latest.Body); notes != "" {
+		rt := widget.NewRichTextFromMarkdown(notes)
+		rt.Wrapping = fyne.TextWrapWord
+		scroll := container.NewVScroll(rt)
+		scroll.SetMinSize(fyne.NewSize(460, 200))
+		content.Add(widget.NewSeparator())
+		content.Add(scroll)
+	}
+
 	var dlg dialog.Dialog
 	if appImagePath() != "" {
 		content.Add(widget.NewButton("Update AppImage now", func() {

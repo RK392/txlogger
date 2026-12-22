@@ -48,3 +48,8 @@ ui.log
 
 *.code-workspace
 scripts/t7immo.lua
+
+# Local Antigravity agent rules and lifecycle hooks (never pushed to git)
+AGENTS.md
+GEMINI.md
+.agents/
