@@ -1121,3 +1121,95 @@ func TestEU0DF25OPIDHitCellsAndNudgeCells(t *testing.T) {
 		t.Errorf("hit cells got[25]=%.0f got[30]=%.0f, want 55, 55", got[25], got[30])
 	}
 }
+
+func TestAutoTuneVoiceAnnouncements(t *testing.T) {
+	origSpeak := speakAutoTuneAnnouncement
+	origStop := stopAutoTuneSpeech
+	origStopBeep := playAutoTuneStopSound
+	defer func() {
+		speakAutoTuneAnnouncement = origSpeak
+		stopAutoTuneSpeech = origStop
+		playAutoTuneStopSound = origStopBeep
+	}()
+
+	// 1. Verify exact voice phrasing across all stages and targets
+	if got := FormatAutoStartVoice(660); got != "Auto tune armed. Target 660." {
+		t.Errorf("FormatAutoStartVoice = %q", got)
+	}
+	if got := FormatAutoPhaseVoice(AutoWaitingPull, AutoPullPending, 660); got != "" {
+		t.Errorf("WOT_DETECTING should be silent, got %q", got)
+	}
+	if got := FormatAutoPhaseVoice(AutoPullPending, AutoPullActive, 660); got != "Pull active. Target 660." {
+		t.Errorf("AutoPullActive voice = %q", got)
+	}
+	if got := FormatAutoPhaseVoice(AutoPullActive, AutoPullActive, 660); got != "" {
+		t.Errorf("duplicate AutoPullActive should be silent, got %q", got)
+	}
+	if got := FormatAutoPhaseVoice(AutoPullActive, AutoSettling, 660); got != "Pull complete. Settling." {
+		t.Errorf("AutoSettling voice = %q", got)
+	}
+	if got := FormatAutoAdvanceVoice(AutoPullOutcome{ShouldUpload: true, UpdatedCells: 1}, 720, 1, false); got != "Uploaded 1 cell. Next target 720." {
+		t.Errorf("advance 1 cell voice = %q", got)
+	}
+	if got := FormatAutoAdvanceVoice(AutoPullOutcome{ShouldUpload: true, UpdatedCells: 4}, 780, 1, false); got != "Uploaded 4 cells. Next target 780." {
+		t.Errorf("advance 4 cells voice = %q", got)
+	}
+	if got := FormatAutoAdvanceVoice(AutoPullOutcome{ShouldUpload: false, UpdatedCells: 0}, 660, 2, true); got != "On target. Cycle 2. Target 660." {
+		t.Errorf("wrap on target voice = %q", got)
+	}
+	if got := FormatAutoStopVoice("Auto-Tune stopped by operator."); got != "Auto tune stopped." {
+		t.Errorf("manual stop voice = %q", got)
+	}
+	if got := FormatAutoStopVoice("AUTO-TUNE STOPPED: SRAM upload of BFuelCal.Map failed (UNSYNCED)"); got != "Upload failed. Auto tune stopped." {
+		t.Errorf("upload failure stop voice = %q", got)
+	}
+
+	// 2. Verify hold voice phrases on knock, mid-blend, and 0 valid samples
+	knkFuel := DecideAutoFuelOutcome(FuelProposal{KnockDetected: true, UpdatedCells: 2}, 780)
+	if knkFuel.VoiceHoldMsg != "Knock warning. Enrichment uploaded. Holding 780." {
+		t.Errorf("knkFuel.VoiceHoldMsg = %q", knkFuel.VoiceHoldMsg)
+	}
+	knkBoost := DecideAutoBoostOutcome(BoostProposal{KnockDetected: true, UpdatedCells: 0}, 900)
+	if knkBoost.VoiceHoldMsg != "Knock warning. Holding 900." {
+		t.Errorf("knkBoost.VoiceHoldMsg = %q", knkBoost.VoiceHoldMsg)
+	}
+	midBlend := DecideAutoFuelOutcome(FuelProposal{TargetBlocked: true, TargetBlockReason: "Mid-blend"}, 840)
+	if midBlend.VoiceHoldMsg != "Mid blend blocked. Holding 840." {
+		t.Errorf("midBlend.VoiceHoldMsg = %q", midBlend.VoiceHoldMsg)
+	}
+	noSamp := DecideAutoFuelOutcome(FuelProposal{ValidSamples: 0, UpdatedCells: 0}, 720)
+	if noSamp.VoiceHoldMsg != "No valid samples. Holding 720." {
+		t.Errorf("noSamp.VoiceHoldMsg = %q", noSamp.VoiceHoldMsg)
+	}
+
+	// 3. Verify widget voiceEnabled toggle gates announcements and stopAutoTune speaks/silences properly
+	var spoken []string
+	stoppedSpeech := 0
+	speakAutoTuneAnnouncement = func(msg string) { spoken = append(spoken, msg) }
+	stopAutoTuneSpeech = func() { stoppedSpeech++ }
+	playAutoTuneStopSound = func() {}
+
+	w := &Widget{autoTuner: NewAutoTuner(DefaultAutoTuneConfig()), voiceEnabled: false}
+	w.announceVoice("Should stay muted")
+	if len(spoken) != 0 {
+		t.Fatalf("muted widget spoke %v", spoken)
+	}
+
+	w.voiceEnabled = true
+	if _, _, _, err := w.autoTuner.Start([]float64{660, 780}); err != nil {
+		t.Fatal(err)
+	}
+	w.stopAutoTune("Auto-Tune stopped by operator.")
+	if len(spoken) != 1 || spoken[0] != "Auto tune stopped." {
+		t.Fatalf("stopAutoTune spoken = %v, want [Auto tune stopped.]", spoken)
+	}
+
+	// Silent close (empty reason) stops speech without talking after window closes
+	if _, _, _, err := w.autoTuner.Start([]float64{660}); err != nil {
+		t.Fatal(err)
+	}
+	w.stopAutoTune("")
+	if stoppedSpeech != 1 || len(spoken) != 1 {
+		t.Fatalf("silent stopAutoTune: stoppedSpeech=%d spoken=%v, want 1 and unchanged spoken", stoppedSpeech, spoken)
+	}
+}

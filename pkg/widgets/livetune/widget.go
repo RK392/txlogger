@@ -60,6 +60,7 @@ type Widget struct {
 	boostProposal      BoostProposal
 	foldIFacEnabled    bool
 	foldIFacFrac       float64
+	voiceEnabled       bool
 	fuelTargetOverride string // "", "BFuelCal.Map", or "BFuelCal.StartMap"
 	pidXSP             []float64
 	pidYSP             []float64
@@ -72,6 +73,7 @@ type Widget struct {
 	syncBadgeText     *canvas.Text
 	confirmGearCheck  *widget.Check
 	autoBtn           *widget.Button
+	voiceCheck        *widget.Check
 	autoStatusLbl     *widget.Label
 	targetBigBg       *canvas.Rectangle
 	targetBigCaption  *canvas.Text
@@ -110,6 +112,7 @@ func NewWidget(cfg WidgetConfig) *Widget {
 		stepper:      NewStepper([]float64{660, 720, 780, 840, 900, 1050, 1400}),
 		autoTuner:    NewAutoTuner(DefaultAutoTuneConfig()),
 		foldIFacFrac: 0.60,
+		voiceEnabled: true,
 		pidXSP:       []float64{-200, -100, -50, 0, 30, 100, 200},
 		pidYSP:       []float64{1000, 1600, 2000, 3000, 4000, 5000, 6000},
 	}
@@ -577,6 +580,16 @@ func (w *Widget) buildUI() {
 		w.focusSelf()
 	})
 	w.autoBtn.Importance = widget.HighImportance
+	w.voiceCheck = widget.NewCheck("Voice", func(on bool) {
+		w.mu.Lock()
+		w.voiceEnabled = on
+		w.mu.Unlock()
+		if !on && stopAutoTuneSpeech != nil {
+			stopAutoTuneSpeech()
+		}
+		w.focusSelf()
+	})
+	w.voiceCheck.SetChecked(w.voiceEnabled)
 	w.autoStatusLbl = widget.NewLabelWithStyle("Auto-Tune: OFF", fyne.TextAlignLeading, fyne.TextStyle{Bold: true})
 
 	// Large-font current target MaxAirmass readout for quick glances on the road.
@@ -602,7 +615,7 @@ func (w *Widget) buildUI() {
 			w.colsEntry,
 		),
 		container.NewHBox(w.activeColLabel, clampNowBtn, restoreMaxAirBtn),
-		container.NewBorder(nil, nil, w.autoBtn, nil, w.autoStatusLbl),
+		container.NewBorder(nil, nil, container.NewHBox(w.autoBtn, w.voiceCheck), nil, w.autoStatusLbl),
 	)
 	clampPanel := container.NewBorder(nil, nil, nil, targetBigBadge, clampLeft)
 
@@ -1068,6 +1081,7 @@ func (w *Widget) subscribeEbus() {
 
 	w.ebusCancels = append(w.ebusCancels, ebus.SubscribeFunc(ebus.TOPIC_FRAME, func(_ float64) {
 		var autoTrig *AutoTuneTrigger
+		var phaseVoice string
 		w.mu.Lock()
 		if w.capturing {
 			snap := w.liveSample
@@ -1075,13 +1089,31 @@ func (w *Widget) subscribeEbus() {
 			w.pullSamples = append(w.pullSamples, snap)
 		}
 		if w.autoTuner != nil && w.autoTuner.Active() {
+			prevPhase := w.autoTuner.Phase()
 			autoTrig = w.autoTuner.OnSample(w.liveSample, time.Now())
+			newPhase := w.autoTuner.Phase()
+			phaseVoice = FormatAutoPhaseVoice(prevPhase, newPhase, w.autoTuner.CurrentTargetMgC())
 		}
 		w.mu.Unlock()
+		if phaseVoice != "" {
+			w.announceVoice(phaseVoice)
+		}
 		if autoTrig != nil {
 			go w.handleAutoTrigger(autoTrig)
 		}
 	}))
+}
+
+func (w *Widget) announceVoice(text string) {
+	if text == "" {
+		return
+	}
+	w.mu.Lock()
+	enabled := w.voiceEnabled
+	w.mu.Unlock()
+	if enabled && speakAutoTuneAnnouncement != nil {
+		speakAutoTuneAnnouncement(text)
+	}
 }
 
 func (w *Widget) parseEntryColumns() []float64 {
@@ -1162,6 +1194,7 @@ func (w *Widget) startAutoTune() {
 		if playAutoTuneStartSound != nil {
 			playAutoTuneStartSound()
 		}
+		w.announceVoice(FormatAutoStartVoice(firstTarget))
 		w.appendConsole(fmt.Sprintf("AUTO-TUNE armed at target 1/%d (%.0f mg/c). Monitoring Out.X_AccPedal > 98%% for >= 1.0s...",
 			len(sortedCols), firstTarget))
 		fyne.Do(w.refreshUI)
@@ -1185,7 +1218,10 @@ func (w *Widget) stopAutoTune(reason string) {
 			playAutoTuneStopSound()
 		}
 		if reason != "" {
+			w.announceVoice(FormatAutoStopVoice(reason))
 			w.appendConsole(reason)
+		} else if stopAutoTuneSpeech != nil {
+			stopAutoTuneSpeech()
 		}
 	}
 }
@@ -1264,6 +1300,7 @@ func (w *Widget) handleAutoTrigger(trig *AutoTuneTrigger) {
 		w.autoTuner.SetWarning(outcome.Warning)
 		_, _, _, _, _ = w.autoTuner.CompleteUpload(trig.Generation, false)
 		w.mu.Unlock()
+		w.announceVoice(outcome.VoiceHoldMsg)
 		fyne.Do(w.refreshUI)
 		return
 	}
@@ -1284,6 +1321,7 @@ func (w *Widget) handleAutoTrigger(trig *AutoTuneTrigger) {
 	if !ok {
 		return
 	}
+	w.announceVoice(FormatAutoAdvanceVoice(outcome, target, cycle, didWrap))
 	if didWrap {
 		w.appendConsole(fmt.Sprintf("AUTO-TUNE: Completed sequence — cycling back to start (Cycle %d, target 1: %.0f mg/c). Waiting for next WOT pull...",
 			cycle, target))

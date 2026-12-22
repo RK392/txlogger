@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/roffe/txlogger/pkg/sound"
@@ -342,10 +343,12 @@ func (a *AutoTuner) StatusText(now time.Time) string {
 type AutoPullOutcome struct {
 	SymbolName    string
 	ProposedVals  []float64
+	UpdatedCells  int
 	ShouldUpload  bool
 	ShouldAdvance bool
 	Warning       string
 	ConsoleMsg    string
+	VoiceHoldMsg  string
 }
 
 // DecideAutoFuelOutcome applies the hardened Fuel Auto-Tune policy:
@@ -363,12 +366,14 @@ func DecideAutoFuelOutcome(fp FuelProposal, targetMgC float64) AutoPullOutcome {
 	out := AutoPullOutcome{
 		SymbolName:   symName,
 		ProposedVals: fp.ProposedMap,
+		UpdatedCells: fp.UpdatedCells,
 	}
 	if fp.TargetBlocked {
 		out.ShouldUpload = false
 		out.ShouldAdvance = false
 		out.Warning = fp.TargetBlockReason
 		out.ConsoleMsg = fmt.Sprintf("AUTO-TUNE: %s (holding %.0f mg/c)", fp.TargetBlockReason, targetMgC)
+		out.VoiceHoldMsg = fmt.Sprintf("Mid blend blocked. Holding %.0f.", targetMgC)
 		return out
 	}
 	if fp.KnockDetected {
@@ -378,11 +383,13 @@ func DecideAutoFuelOutcome(fp FuelProposal, targetMgC float64) AutoPullOutcome {
 			out.Warning = fmt.Sprintf("KNOCK WARNING: enrichment uploaded (%d cell(s)) / holding %.0f mg/c — re-pull to verify knock-free",
 				fp.UpdatedCells, targetMgC)
 			out.ConsoleMsg = fmt.Sprintf("AUTO-TUNE: %s (%s)", out.Warning, fp.KnockReason)
+			out.VoiceHoldMsg = fmt.Sprintf("Knock warning. Enrichment uploaded. Holding %.0f.", targetMgC)
 		} else {
 			out.ShouldUpload = false
 			out.Warning = fmt.Sprintf("KNOCK WARNING: 0 cells updated (lean-outs filtered) / holding %.0f mg/c — re-pull to verify knock-free",
 				targetMgC)
 			out.ConsoleMsg = fmt.Sprintf("AUTO-TUNE: %s (%s)", out.Warning, fp.KnockReason)
+			out.VoiceHoldMsg = fmt.Sprintf("Knock warning. Holding %.0f.", targetMgC)
 		}
 		return out
 	}
@@ -391,6 +398,7 @@ func DecideAutoFuelOutcome(fp FuelProposal, targetMgC float64) AutoPullOutcome {
 		out.ShouldAdvance = false
 		out.ConsoleMsg = fmt.Sprintf("AUTO-TUNE: 0 valid gated samples at %.0f mg/c (Rejected Gear:%d Slip:%d TrqLim:%d) — keeping current target and waiting for next pull.",
 			targetMgC, fp.RejectedGear, fp.RejectedSlip, fp.RejectedTrqLim)
+		out.VoiceHoldMsg = fmt.Sprintf("No valid samples. Holding %.0f.", targetMgC)
 		return out
 	}
 	out.ShouldAdvance = true
@@ -415,6 +423,7 @@ func DecideAutoBoostOutcome(bp BoostProposal, targetMgC float64) AutoPullOutcome
 	out := AutoPullOutcome{
 		SymbolName:   "BoostCal.RegMap",
 		ProposedVals: bp.ProposedRegMap,
+		UpdatedCells: bp.UpdatedCells,
 	}
 	if bp.KnockDetected {
 		out.ShouldAdvance = false
@@ -423,10 +432,12 @@ func DecideAutoBoostOutcome(bp BoostProposal, targetMgC float64) AutoPullOutcome
 			out.ShouldUpload = true
 			out.Warning = fmt.Sprintf("KNOCK WARNING: PWM increases blocked, reductions uploaded (%d cell(s)) / holding %.0f mg/c — re-pull to verify knock-free",
 				bp.UpdatedCells, targetMgC)
+			out.VoiceHoldMsg = fmt.Sprintf("Knock warning. Boost reduced. Holding %.0f.", targetMgC)
 		} else {
 			out.ShouldUpload = false
 			out.Warning = fmt.Sprintf("KNOCK WARNING: PWM increases blocked / holding %.0f mg/c — re-pull to verify knock-free",
 				targetMgC)
+			out.VoiceHoldMsg = fmt.Sprintf("Knock warning. Holding %.0f.", targetMgC)
 		}
 		out.ConsoleMsg = fmt.Sprintf("AUTO-TUNE: %s (%s)", out.Warning, bp.KnockReason)
 		return out
@@ -435,6 +446,7 @@ func DecideAutoBoostOutcome(bp BoostProposal, targetMgC float64) AutoPullOutcome
 		out.ShouldUpload = false
 		out.ShouldAdvance = false
 		out.ConsoleMsg = fmt.Sprintf("AUTO-TUNE: 0 valid gated Boost samples at %.0f mg/c — keeping current target and waiting for next pull.", targetMgC)
+		out.VoiceHoldMsg = fmt.Sprintf("No valid samples. Holding %.0f.", targetMgC)
 		return out
 	}
 	out.ShouldAdvance = true
@@ -450,12 +462,63 @@ func DecideAutoBoostOutcome(bp BoostProposal, targetMgC float64) AutoPullOutcome
 	return out
 }
 
-// playAutoTuneStartSound and playAutoTuneStopSound emit complementary audible
-// two-tone alerts from the speakers when Auto-Tune starts (ascending) or stops
-// (descending). Overridable in tests.
+// FormatAutoStartVoice formats the spoken announcement when Auto-Tune arms.
+func FormatAutoStartVoice(targetMgC float64) string {
+	return fmt.Sprintf("Auto tune armed. Target %.0f.", targetMgC)
+}
+
+// FormatAutoPhaseVoice returns the spoken announcement for a live AutoTuner
+// phase transition, or empty string if the transition should stay silent.
+func FormatAutoPhaseVoice(prevPhase, nextPhase AutoTunePhase, targetMgC float64) string {
+	if prevPhase == nextPhase {
+		return ""
+	}
+	switch nextPhase {
+	case AutoPullActive:
+		return fmt.Sprintf("Pull active. Target %.0f.", targetMgC)
+	case AutoSettling:
+		if prevPhase == AutoPullActive {
+			return "Pull complete. Settling."
+		}
+	}
+	return ""
+}
+
+// FormatAutoAdvanceVoice formats the spoken announcement after a clean pull
+// uploads/verifies and advances (or wraps) to the next target airmass.
+func FormatAutoAdvanceVoice(outcome AutoPullOutcome, nextTarget float64, cycle int, didWrap bool) string {
+	var prefix string
+	switch {
+	case outcome.ShouldUpload && outcome.UpdatedCells == 1:
+		prefix = "Uploaded 1 cell."
+	case outcome.ShouldUpload && outcome.UpdatedCells > 1:
+		prefix = fmt.Sprintf("Uploaded %d cells.", outcome.UpdatedCells)
+	default:
+		prefix = "On target."
+	}
+	if didWrap {
+		return fmt.Sprintf("%s Cycle %d. Target %.0f.", prefix, cycle, nextTarget)
+	}
+	return fmt.Sprintf("%s Next target %.0f.", prefix, nextTarget)
+}
+
+// FormatAutoStopVoice formats the spoken announcement when Auto-Tune stops.
+func FormatAutoStopVoice(reason string) string {
+	low := strings.ToLower(reason)
+	if strings.Contains(low, "failed") || strings.Contains(low, "unsynced") || strings.Contains(low, "aborted") {
+		return "Upload failed. Auto tune stopped."
+	}
+	return "Auto tune stopped."
+}
+
+// playAutoTuneStartSound, playAutoTuneStopSound, speakAutoTuneAnnouncement, and
+// stopAutoTuneSpeech emit audible chimes and OS TTS voice announcements during
+// Auto-Tune. Overridable in tests.
 var (
-	playAutoTuneStartSound = defaultPlayAutoTuneStartSound
-	playAutoTuneStopSound  = defaultPlayAutoTuneStopSound
+	playAutoTuneStartSound    = defaultPlayAutoTuneStartSound
+	playAutoTuneStopSound     = defaultPlayAutoTuneStopSound
+	speakAutoTuneAnnouncement = sound.Speak
+	stopAutoTuneSpeech        = sound.StopSpeech
 )
 
 func playPCMAsync(pcm []byte) {

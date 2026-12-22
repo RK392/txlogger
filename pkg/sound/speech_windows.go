@@ -5,6 +5,7 @@ package sound
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"unsafe"
 
@@ -19,12 +20,20 @@ const (
 	spfAsync          = 0x01
 	spfPurgeBeforeSpk = 0x02
 	spfIsNotXML       = 0x10
-
-	// ISpVoice COM vtable method indices (IUnknown:0..2, ISpNotifySource:3..9,
-	// ISpEventSource:10..12, ISpVoice:13..32)
-	spVoiceReleaseIdx = 2
-	spVoiceSpeakIdx   = 20
 )
+
+// spVoiceVtbl mirrors the prefix of the ISpVoice COM vtable
+// (IUnknown:0..2, ISpNotifySource:3..9, ISpEventSource:10..12, ISpVoice:13..20).
+type spVoiceVtbl struct {
+	_       [2]uintptr
+	release uintptr // index 2: IUnknown::Release
+	_       [17]uintptr
+	speak   uintptr // index 20: ISpVoice::Speak
+}
+
+type spVoiceObj struct {
+	vtbl *spVoiceVtbl
+}
 
 type winSpeechReq struct {
 	text string
@@ -32,8 +41,9 @@ type winSpeechReq struct {
 }
 
 var (
-	winSpeechOnce sync.Once
-	winSpeechCh   chan winSpeechReq
+	winSpeechOnce  sync.Once
+	winSpeechReady atomic.Bool
+	winSpeechCh    chan winSpeechReq
 )
 
 func ensureWinSpeechWorker() {
@@ -41,6 +51,7 @@ func ensureWinSpeechWorker() {
 		// Capacity 1 with non-blocking drain enforces latest-wins semantics so
 		// callers never block even if COM is still initializing.
 		winSpeechCh = make(chan winSpeechReq, 1)
+		winSpeechReady.Store(true)
 		go runWinSpeechWorker(winSpeechCh)
 	})
 }
@@ -68,7 +79,7 @@ func runWinSpeechWorker(ch <-chan winSpeechReq) {
 		return
 	}
 
-	var voice uintptr
+	var voice *spVoiceObj
 	hr, _, _ = coCreate.Call(
 		uintptr(unsafe.Pointer(&clsid)),
 		0,
@@ -76,28 +87,30 @@ func runWinSpeechWorker(ch <-chan winSpeechReq) {
 		uintptr(unsafe.Pointer(&iid)),
 		uintptr(unsafe.Pointer(&voice)),
 	)
-	if hr != 0 || voice == 0 {
+	if hr != 0 || voice == nil || voice.vtbl == nil {
 		for range ch {
 		}
 		return
 	}
 
-	vtable := *(*[36]uintptr)(unsafe.Pointer(*(*uintptr)(unsafe.Pointer(voice))))
-	defer syscall.SyscallN(vtable[spVoiceReleaseIdx], voice)
+	releasePtr := voice.vtbl.release
+	speakPtr := voice.vtbl.speak
+	defer func() {
+		_, _, _ = syscall.SyscallN(releasePtr, uintptr(unsafe.Pointer(voice)))
+	}()
 
-	speakPtr := vtable[spVoiceSpeakIdx]
 	emptyUTF16, _ := windows.UTF16PtrFromString("")
 
 	for req := range ch {
 		if req.stop || req.text == "" {
-			_, _, _ = syscall.SyscallN(speakPtr, voice, uintptr(unsafe.Pointer(emptyUTF16)), spfAsync|spfPurgeBeforeSpk, 0)
+			_, _, _ = syscall.SyscallN(speakPtr, uintptr(unsafe.Pointer(voice)), uintptr(unsafe.Pointer(emptyUTF16)), spfAsync|spfPurgeBeforeSpk, 0)
 			continue
 		}
 		txtPtr, err := windows.UTF16PtrFromString(req.text)
 		if err != nil {
 			continue
 		}
-		_, _, _ = syscall.SyscallN(speakPtr, voice, uintptr(unsafe.Pointer(txtPtr)), spfAsync|spfPurgeBeforeSpk|spfIsNotXML, 0)
+		_, _, _ = syscall.SyscallN(speakPtr, uintptr(unsafe.Pointer(voice)), uintptr(unsafe.Pointer(txtPtr)), spfAsync|spfPurgeBeforeSpk|spfIsNotXML, 0)
 	}
 }
 
@@ -119,7 +132,7 @@ func osSpeak(text string) {
 }
 
 func osStopSpeech() {
-	if winSpeechCh == nil {
+	if !winSpeechReady.Load() {
 		return
 	}
 	enqueueWinSpeech(winSpeechReq{stop: true})
