@@ -349,7 +349,7 @@ func (w *BaseBoostWidget) buildUI() {
 
 	safetyNote := widget.NewLabel(
 		"Safety: Entering Base Boost writes EnableBoostAdap=0, BoostCal.ST_Enable=0, BoostProt.PWMCalc=20 (2.0% PWM), and ST_PWM2Perc=0 with SRAM readback verify. " +
-			"Stop, Auto-Finish, [Esc], Revert, or closing this window always restores BoostCal.ST_Enable=1.",
+			"Stop, Auto-Finish, [Esc], Revert, or closing this window always restores original BoostCal.ST_Enable & BoostCal.EnableBoostAdap.",
 	)
 	safetyNote.Wrapping = fyne.TextWrapWord
 
@@ -404,6 +404,7 @@ func (w *BaseBoostWidget) subscribeEbus() {
 	sub("Out.X_AccPedal", func(v float64) { w.liveSample.PedalOut = v; w.liveSample.HasPedal = true })
 	sub("Out.PWM_BoostCntrl", func(v float64) { w.liveSample.PWMPct = v; w.liveSample.HasPWM = true })
 	sub("ActualIn.p_AirInlet", func(v float64) { w.liveSample.PressBar = v; w.liveSample.HasPress = true })
+	sub("In.p_AirBefThrottle", func(v float64) { w.liveSample.PBefThrottle = v; w.liveSample.HasPBefThrottle = true })
 	sub("ActualIn.T_Engine", func(v float64) { w.liveSample.TEngine = v; w.liveSample.HasTEng = true })
 	sub("ActualIn.T_AirInlet", func(v float64) { w.liveSample.TAirInl = v; w.liveSample.HasTAir = true })
 	sub("AirComp.LimComp", func(v float64) { w.liveSample.LimComp = v; w.liveSample.HasLimC = true })
@@ -549,7 +550,7 @@ func (w *BaseBoostWidget) stopAndRestore(reason string) {
 					fyne.Do(func() { dialog.ShowError(err, w.cfg.ParentWindow) })
 				}
 			} else {
-				w.appendConsole("Normal boost RESTORED (BoostCal.ST_Enable=1, BoostCal.EnableBoostAdap=1 verified).")
+				w.appendConsole(fmt.Sprintf("Normal boost RESTORED (%s).", w.lock.RestoredStatusSummary()))
 			}
 			w.refreshUI()
 		}()
@@ -578,7 +579,7 @@ func (w *BaseBoostWidget) toggleManualLock() {
 					fyne.Do(func() { dialog.ShowError(err, w.cfg.ParentWindow) })
 				}
 			} else {
-				w.appendConsole("Normal boost RESTORED (ST_Enable=1).")
+				w.appendConsole(fmt.Sprintf("Normal boost RESTORED (%s).", w.lock.RestoredStatusSummary()))
 			}
 			w.refreshUI()
 			return
@@ -720,7 +721,7 @@ func (w *BaseBoostWidget) uploadTablesAndRestore(res BaseBoostResult, _ uint64) 
 				uploadErr = rerr
 			}
 		} else {
-			w.appendConsole("Normal boost RESTORED (BoostCal.ST_Enable=1, BoostCal.EnableBoostAdap=1 verified).")
+			w.appendConsole(fmt.Sprintf("Normal boost RESTORED (%s).", w.lock.RestoredStatusSummary()))
 		}
 	}
 	return uploadErr

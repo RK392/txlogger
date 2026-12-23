@@ -352,9 +352,116 @@ func TestComputeBaseBoostReconstructsLimCompWhenAbsent(t *testing.T) {
 	if res.UsedReconLimComp == 0 || res.UsedDirectLimComp != 0 {
 		t.Fatalf("expected reconstructed LimComp usage, got direct=%d recon=%d", res.UsedDirectLimComp, res.UsedReconLimComp)
 	}
-	// idx 8 = 3160 RPM -> 872 / 1.09 = 800 mg/c
-	if math.Abs(res.ProposedILimTab[8]-800) > 1.0 {
-		t.Errorf("reconstructed I_LimTab[3160] = %.0f, want 800", res.ProposedILimTab[8])
+	// idx 8 = 3160 RPM -> 872 / 1.09 = 800 mg/c normalized; default -20 mg/c overlap -> 780 mg/c
+	if math.Abs(res.Bins[8].NormBaseMgC-800) > 1.0 {
+		t.Errorf("reconstructed NormBase[3160] = %.0f, want 800", res.Bins[8].NormBaseMgC)
+	}
+	if math.Abs(res.ProposedPLimTab[8]-780) > 1.0 || math.Abs(res.ProposedILimTab[8]-780) > 1.0 {
+		t.Errorf("default -20 overlap P/I_LimTab[3160] = %.0f/%.0f, want 780/780", res.ProposedPLimTab[8], res.ProposedILimTab[8])
+	}
+	// Verify offset remains user-adjustable (e.g. 0 mg/c -> 800 mg/c)
+	zeroCfg := DefaultBaseBoostConfig()
+	zeroCfg.PLimOffsetMgC = 0
+	zeroCfg.ILimOffsetMgC = 0
+	resZero := ComputeBaseBoostCalibration(md, samples, zeroCfg, GearGateConfig{})
+	if math.Abs(resZero.ProposedILimTab[8]-800) > 1.0 {
+		t.Errorf("0-offset I_LimTab[3160] = %.0f, want 800", resZero.ProposedILimTab[8])
+	}
+}
+
+// TestBaseBoostAllowsUnthrottledAirDem61AndRejectsThrottled verifies that
+// ECMStat.ST_ActiveAirDem == 61 (gear torque limit, e.g. 2nd gear high RPM)
+// is accepted during base-boost calibration ONLY when Boost.SetValue still has
+// >= 30 mg/c headroom above MAF and In.p_AirBefThrottle - ActualIn.p_AirInlet
+// proves the throttle plate is wide open (<= 0.05 bar).
+func TestBaseBoostAllowsUnthrottledAirDem61AndRejectsThrottled(t *testing.T) {
+	fw := makeBaseBoostMockFW()
+	md, _ := LoadBaseBoostMapData(fw)
+	gate := DefaultGearGateConfig()
+
+	var samples []BaseBoostSample
+	tSec := 0.0
+	// Spool-in rows (0.0..0.6s)
+	for i := 0; i < 6; i++ {
+		samples = append(samples, BaseBoostSample{
+			TimeSec: tSec, FileID: 1, RPM: 4300, MAF: 780, SetValue: 965, HasSetV: true,
+			PedalOut: 100, HasPedal: true, PWMPct: 2.0, HasPWM: true,
+			PressBar: 1.43, HasPress: true, PBefThrottle: 1.45, HasPBefThrottle: true,
+			TEngine: 95, HasTEng: true, LimComp: 968, HasLimC: true,
+			GearCode: 6, HasGear: true, ActiveAirDem: 61, HasActiveAirDem: true,
+		})
+		tSec += 0.1
+	}
+	// 6 clean unthrottled Gear 6 rows with AirDem=61 (pBef-pIn = 0.022 bar, headroom = 185 mg/c)
+	for i := 0; i < 6; i++ {
+		samples = append(samples, BaseBoostSample{
+			TimeSec: tSec, FileID: 1, RPM: 4300, MAF: 782, SetValue: 967, HasSetV: true,
+			PedalOut: 100, HasPedal: true, PWMPct: 2.0, HasPWM: true,
+			PressBar: 1.434, HasPress: true, PBefThrottle: 1.456, HasPBefThrottle: true,
+			TEngine: 97, HasTEng: true, LimComp: 968, HasLimC: true,
+			GearCode: 6, HasGear: true, ActiveAirDem: 61, HasActiveAirDem: true,
+		})
+		tSec += 0.05
+	}
+	// 1 throttled AirDem=61 row (pBef - pIn = 0.18 bar > 0.05 -> must reject!)
+	samples = append(samples, BaseBoostSample{
+		TimeSec: tSec, FileID: 1, RPM: 4300, MAF: 600, SetValue: 950, HasSetV: true,
+		PedalOut: 100, HasPedal: true, PWMPct: 2.0, HasPWM: true,
+		PressBar: 1.30, HasPress: true, PBefThrottle: 1.48, HasPBefThrottle: true,
+		TEngine: 97, HasTEng: true, LimComp: 968, HasLimC: true,
+		GearCode: 6, HasGear: true, ActiveAirDem: 61, HasActiveAirDem: true,
+	})
+	tSec += 0.05
+	// 1 tight-headroom AirDem=61 row (SetValue - MAF = 20 < 30 -> must reject!)
+	samples = append(samples, BaseBoostSample{
+		TimeSec: tSec, FileID: 1, RPM: 4300, MAF: 780, SetValue: 800, HasSetV: true,
+		PedalOut: 100, HasPedal: true, PWMPct: 2.0, HasPWM: true,
+		PressBar: 1.43, HasPress: true, PBefThrottle: 1.45, HasPBefThrottle: true,
+		TEngine: 97, HasTEng: true, LimComp: 968, HasLimC: true,
+		GearCode: 6, HasGear: true, ActiveAirDem: 61, HasActiveAirDem: true,
+	})
+
+	res := ComputeBaseBoostCalibration(md, samples, DefaultBaseBoostConfig(), gate)
+	// idx 11 = 4300 RPM: 782 / 0.968 = 807.85 mg/c; with -20 default offset = 788 mg/c
+	if res.Bins[11].Hits != 6 {
+		t.Fatalf("4300 RPM hits = %d, want 6 (rejections=%+v)", res.Bins[11].Hits, res.Rejections)
+	}
+	if res.Rejections.LimiterRejected != 2 {
+		t.Errorf("LimiterRejected = %d, want 2 (1 throttled + 1 low-headroom AirDem=61)", res.Rejections.LimiterRejected)
+	}
+	if math.Abs(res.Bins[11].NormBaseMgC-807.85) > 1.0 {
+		t.Errorf("4300 RPM NormBase = %.2f, want ~807.85", res.Bins[11].NormBaseMgC)
+	}
+	if math.Abs(res.ProposedPLimTab[11]-788) > 1.0 {
+		t.Errorf("4300 RPM ProposedPLim = %.0f, want 788 (808 - 20)", res.ProposedPLimTab[11])
+	}
+}
+
+// TestBaseBoostLockPreservesOriginalEnableBoostAdapZero verifies that when the
+// loaded binary has BoostCal.EnableBoostAdap = 0, Restore() restores 0 (not 1)
+// and RestoredStatusSummary() reports EnableBoostAdap=0 accurately.
+func TestBaseBoostLockPreservesOriginalEnableBoostAdapZero(t *testing.T) {
+	fw := makeBaseBoostMockFW()
+	adapSym := fw.GetByName("BoostCal.EnableBoostAdap")
+	_ = adapSym.SetData(adapSym.EncodeFloat64s([]float64{0}))
+
+	rw := newRecordingRAMWriter()
+	sess := NewSession("fixed.bin", []byte("fixed"), fw, rw, nil)
+	sess.sleepFn = func(time.Duration) {}
+
+	lock := NewBaseBoostLock(sess)
+	if err := lock.Engage(); err != nil {
+		t.Fatalf("Engage failed: %v", err)
+	}
+	if err := lock.Restore(); err != nil {
+		t.Fatalf("Restore failed: %v", err)
+	}
+	if got := rw.ram[0x00F06300]; !bytes.Equal(got, []byte{0x00, 0x00}) {
+		t.Errorf("restored SRAM BoostCal.EnableBoostAdap = %x, want 0000", got)
+	}
+	summary := lock.RestoredStatusSummary()
+	if !strings.Contains(summary, "BoostCal.ST_Enable=1 verified") || !strings.Contains(summary, "BoostCal.EnableBoostAdap=0 restored") {
+		t.Errorf("unexpected RestoredStatusSummary: %q", summary)
 	}
 }
 
@@ -417,9 +524,9 @@ func TestBaseBoostAutoControllerAccumulatesPulls(t *testing.T) {
 // AirComp.LimComp, ST_PPartEnable, ST_IPartEnable, PWM, and SetValue cleanly.
 func TestLoadBaseBoostSamplesFromCSV(t *testing.T) {
 	csvData := strings.Join([]string{
-		"Timestamp,ActualIn.n_Engine,MAF.m_AirInlet,Boost.SetValue,Out.X_AccPedal,Out.PWM_BoostCntrl,ActualIn.p_AirInlet,ActualIn.T_Engine,AirComp.LimComp,BoostProt.ST_PPartEnable,BoostProt.ST_IPartEnable",
-		`"2026-12-23 12:00:00,000",3160,880,1180,100,2.0,1.50,88,1100,1,1`,
-		`"2026-12-23 12:00:00,100",3160,880,1180,100,2.0,1.50,88,1100,1,1`,
+		"Timestamp,ActualIn.n_Engine,MAF.m_AirInlet,Boost.SetValue,Out.X_AccPedal,Out.PWM_BoostCntrl,ActualIn.p_AirInlet,In.p_AirBefThrottle,ActualIn.T_Engine,AirComp.LimComp,BoostProt.ST_PPartEnable,BoostProt.ST_IPartEnable",
+		`"2026-12-23 12:00:00,000",3160,880,1180,100,2.0,1.50,1.52,88,1100,1,1`,
+		`"2026-12-23 12:00:00,100",3160,880,1180,100,2.0,1.50,1.52,88,1100,1,1`,
 	}, "\n")
 	rows, err := LoadBaseBoostSamplesFromReader("test.csv", strings.NewReader(csvData), 1)
 	if err != nil {
@@ -428,7 +535,7 @@ func TestLoadBaseBoostSamplesFromCSV(t *testing.T) {
 	if len(rows) != 2 {
 		t.Fatalf("rows = %d, want 2", len(rows))
 	}
-	if !rows[0].HasLimC || rows[0].LimComp != 1100 || !rows[0].HasSTPPart || rows[0].STPPart != 1 || !rows[0].HasSTIPart || rows[0].STIPart != 1 {
+	if !rows[0].HasLimC || rows[0].LimComp != 1100 || !rows[0].HasSTPPart || rows[0].STPPart != 1 || !rows[0].HasSTIPart || rows[0].STIPart != 1 || !rows[0].HasPBefThrottle || rows[0].PBefThrottle != 1.52 {
 		t.Errorf("parsed row[0] missing expected fields: %+v", rows[0])
 	}
 }

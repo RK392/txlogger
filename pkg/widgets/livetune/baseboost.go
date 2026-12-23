@@ -37,6 +37,7 @@ type BaseBoostConfig struct {
 	MinPedalPct        float64 // minimum Out.X_AccPedal (%) to count as WOT (default 95.0)
 	MaxPWMPct          float64 // maximum Out.PWM_BoostCntrl (%) proving base boost (default 2.5)
 	MinLoadHeadroomMgC float64 // minimum (Boost.SetValue - MAF.m_AirInlet) proving unthrottled WOT (default 15.0)
+	MaxThrottleDropBar float64 // maximum (In.p_AirBefThrottle - ActualIn.p_AirInlet) (bar) proving wide-open throttle when logged (default 0.05)
 	MinSpoolDelaySec   float64 // seconds after WOT onset skipped for turbo spool-up (default 0.60)
 	MaxDPdtBarPerSec   float64 // max |dP/dt| (bar/s) over 200 ms lookback (default 0.35)
 	MinTEngineC        float64 // minimum coolant temp (°C) (default 75.0)
@@ -49,8 +50,8 @@ type BaseBoostConfig struct {
 	MinSamplesPerBin  int     // minimum valid steady WOT samples per RPM breakpoint (default 5)
 	MinCoveredBins    int     // minimum covered target RPM bins before Auto-Calibrate finishes (default 7)
 
-	PLimOffsetMgC           float64 // offset added to normalized base boost for BoostCal.P_LimTab (default 0)
-	ILimOffsetMgC           float64 // offset added to normalized base boost for BoostCal.I_LimTab (default 0)
+	PLimOffsetMgC           float64 // offset added to normalized base boost for BoostCal.P_LimTab (default -20; cancels +2% Hysteres for smooth BPC handoff)
+	ILimOffsetMgC           float64 // offset added to normalized base boost for BoostCal.I_LimTab (default -20; cancels +2% Hysteres for smooth BPC handoff)
 	SmoothingPct            float64 // blend % toward measured base boost (default 100%)
 	MaxStepMgC              float64 // per-calibration step clamp in mg/c (default 150)
 	InterpolateInteriorGaps bool    // linearly interpolate single unhit bins strictly between hit bins (default true)
@@ -66,6 +67,7 @@ func DefaultBaseBoostConfig() BaseBoostConfig {
 		MinPedalPct:             95.0,
 		MaxPWMPct:               2.5,
 		MinLoadHeadroomMgC:      15.0,
+		MaxThrottleDropBar:      0.05,
 		MinSpoolDelaySec:        0.60,
 		MaxDPdtBarPerSec:        0.35,
 		MinTEngineC:             75.0,
@@ -76,8 +78,8 @@ func DefaultBaseBoostConfig() BaseBoostConfig {
 		TargetMaxRPM:            5440.0,
 		MinSamplesPerBin:        5,
 		MinCoveredBins:          7,
-		PLimOffsetMgC:           0.0,
-		ILimOffsetMgC:           0.0,
+		PLimOffsetMgC:           -20.0,
+		ILimOffsetMgC:           -20.0,
 		SmoothingPct:            100.0,
 		MaxStepMgC:              150.0,
 		InterpolateInteriorGaps: true,
@@ -97,6 +99,9 @@ func (c BaseBoostConfig) Normalized() BaseBoostConfig {
 	}
 	if c.MinLoadHeadroomMgC < 0 {
 		c.MinLoadHeadroomMgC = 0
+	}
+	if c.MaxThrottleDropBar <= 0 {
+		c.MaxThrottleDropBar = def.MaxThrottleDropBar
 	}
 	if c.MinSpoolDelaySec < 0 {
 		c.MinSpoolDelaySec = 0
@@ -221,8 +226,10 @@ type BaseBoostSample struct {
 	HasPedal bool
 	PWMPct   float64 // Out.PWM_BoostCntrl (%)
 	HasPWM   bool
-	PressBar float64 // ActualIn.p_AirInlet (bar abs)
-	HasPress bool
+	PressBar        float64 // ActualIn.p_AirInlet (bar abs)
+	HasPress        bool
+	PBefThrottle    float64 // In.p_AirBefThrottle (bar abs, optional unthrottled verification)
+	HasPBefThrottle bool
 	TEngine  float64 // ActualIn.T_Engine (°C)
 	HasTEng  bool
 	TAirInl  float64 // ActualIn.T_AirInlet (°C)
@@ -482,7 +489,13 @@ func ComputeBaseBoostCalibration(
 			}
 
 			// 6. ActiveAirDem / Gear slippage gate (rejects TCM shift cuts, ESP, decel, etc.).
-			if s.HasActiveAirDem {
+			// Allow gear-torque limiter (61) during base-boost calibration ONLY when
+			// Boost.SetValue still exceeds mechanical base boost by >= 30 mg/c and
+			// throttle pressure drop (p_AirBefThrottle - p_AirInlet) proves WOT.
+			allowUnthrottledAirDem61 := s.HasActiveAirDem && s.ActiveAirDem == 61 &&
+				s.HasSetV && s.SetValue > 0 && (s.SetValue-maf) >= math.Max(cfg.MinLoadHeadroomMgC, 30.0) &&
+				(!s.HasPBefThrottle || !s.HasPress || (s.PBefThrottle-s.PressBar) <= cfg.MaxThrottleDropBar)
+			if s.HasActiveAirDem && !allowUnthrottledAirDem61 {
 				if IsActiveAirDemRejected(s.ActiveAirDem, s.IgnOff, s.HasIgn) {
 					res.Rejections.LimiterRejected++
 					prevGear = s.GearCode
@@ -496,33 +509,49 @@ func ComputeBaseBoostCalibration(
 					prevGear = s.GearCode
 					continue
 				}
-				// Evaluate torque ceiling when gate is configured (on base boost, G2/G3/G4/G5 unlocked are well below torque cap).
+				// Evaluate torque ceiling when gate is configured. For base-boost
+				// calibration (PWM <= 2.5%), Gear 2 (codes 6/22) is accepted when
+				// below TorqueCal.M_ManGearLim[2] so high-RPM base boost can be swept
+				// safely at legal speeds without requiring 3rd-gear top speed.
 				if len(gate.MManGearLim) > 0 {
-					gr := gate.EvaluateSample(SampleGateInput{
-						HasGearChannel:  true,
-						GearCode:        s.GearCode,
-						PrevGearCode:    prevGear,
-						HasPedal:        s.HasPedal,
-						PedalOut:        s.PedalOut,
-						HasActiveAirDem: s.HasActiveAirDem,
-						ActiveAirDem:    s.ActiveAirDem,
-						HasIgnOffset:    s.HasIgn,
-						IgnOffset:       s.IgnOff,
-						TargetMgC:       maf,
-						RPM:             s.RPM,
-					})
-					if !gr.Accepted {
-						res.Rejections.LimiterRejected++
-						prevGear = s.GearCode
-						continue
+					if s.GearCode == 6 || s.GearCode == 22 {
+						if len(gate.MManGearLim) > 2 && gate.EstimateTorqueNm(maf, s.RPM) >= gate.MManGearLim[2] {
+							res.Rejections.LimiterRejected++
+							prevGear = s.GearCode
+							continue
+						}
+					} else {
+						gr := gate.EvaluateSample(SampleGateInput{
+							HasGearChannel:  true,
+							GearCode:        s.GearCode,
+							PrevGearCode:    prevGear,
+							HasPedal:        s.HasPedal,
+							PedalOut:        s.PedalOut,
+							HasActiveAirDem: s.HasActiveAirDem && !allowUnthrottledAirDem61,
+							ActiveAirDem:    s.ActiveAirDem,
+							HasIgnOffset:    s.HasIgn,
+							IgnOffset:       s.IgnOff,
+							TargetMgC:       maf,
+							RPM:             s.RPM,
+						})
+						if !gr.Accepted {
+							res.Rejections.LimiterRejected++
+							prevGear = s.GearCode
+							continue
+						}
 					}
 				}
 			}
 			prevGear = s.GearCode
 
-			// 7. Unthrottled headroom check: Boost.SetValue must exceed MAF so the
-			// throttle plate is wide open and NOT restricting airmass below base boost.
+			// 7. Unthrottled headroom check: Boost.SetValue must exceed MAF and
+			// throttle pressure drop must stay minimal so the throttle plate is
+			// wide open and NOT restricting airmass below base boost.
 			if s.HasSetV && s.SetValue > 0 && (s.SetValue-maf) < cfg.MinLoadHeadroomMgC {
+				res.Rejections.ThrottleLimited++
+				continue
+			}
+			if s.HasPBefThrottle && s.HasPress && (s.PBefThrottle-s.PressBar) > cfg.MaxThrottleDropBar {
 				res.Rejections.ThrottleLimited++
 				continue
 			}
@@ -821,11 +850,28 @@ type BaseBoostLock struct {
 	engaged      atomic.Bool // lock-free so TOPIC_FRAME and UI never deadlock with Engage/Restore
 	origSTEnable []byte
 	origAdapEn   []byte
+	origSTVal    float64
+	origAdapVal  float64
+	hasOrigAdap  bool
 }
 
 // NewBaseBoostLock creates a BaseBoostLock bound to session.
 func NewBaseBoostLock(session *Session) *BaseBoostLock {
-	return &BaseBoostLock{session: session}
+	return &BaseBoostLock{session: session, origSTVal: 1, origAdapVal: 1}
+}
+
+// RestoredStatusSummary reports the exact original BoostCal.ST_Enable and
+// BoostCal.EnableBoostAdap values snapshotted from flash and restored to SRAM.
+func (l *BaseBoostLock) RestoredStatusSummary() string {
+	l.mu.Lock()
+	stVal := l.origSTVal
+	adapVal := l.origAdapVal
+	hasAdap := l.hasOrigAdap
+	l.mu.Unlock()
+	if hasAdap {
+		return fmt.Sprintf("BoostCal.ST_Enable=%.0f verified, BoostCal.EnableBoostAdap=%.0f restored", stVal, adapVal)
+	}
+	return fmt.Sprintf("BoostCal.ST_Enable=%.0f verified", stVal)
 }
 
 // IsEngaged reports whether base-boost SRAM lock is currently active.
@@ -855,6 +901,11 @@ func (l *BaseBoostLock) Engage() error {
 		orig := slices.Clone(stSym.Bytes())
 		if len(orig) != int(stSym.Length) {
 			orig = stSym.EncodeFloat64s([]float64{1})
+			l.origSTVal = 1
+		} else if vals := stSym.Float64s(); len(vals) > 0 {
+			l.origSTVal = vals[0]
+		} else {
+			l.origSTVal = 1
 		}
 		l.origSTEnable = orig
 	}
@@ -862,7 +913,13 @@ func (l *BaseBoostLock) Engage() error {
 		orig := slices.Clone(adapSym.Bytes())
 		if len(orig) != int(adapSym.Length) {
 			orig = adapSym.EncodeFloat64s([]float64{1})
+			l.origAdapVal = 1
+		} else if vals := adapSym.Float64s(); len(vals) > 0 {
+			l.origAdapVal = vals[0]
+		} else {
+			l.origAdapVal = 1
 		}
+		l.hasOrigAdap = true
 		l.origAdapEn = orig
 	}
 	origST := slices.Clone(l.origSTEnable)
@@ -1200,6 +1257,7 @@ func LoadBaseBoostSamplesFromReader(name string, r io.Reader, fileID int) ([]Bas
 		s.PedalOut, s.HasPedal = getFirst(rec, "Out.X_AccPedal", "ActualIn.X_AccPedal")
 		s.PWMPct, s.HasPWM = getFirst(rec, "Out.PWM_BoostCntrl")
 		s.PressBar, s.HasPress = getFirst(rec, "ActualIn.p_AirInlet", "In.p_AirInlet")
+		s.PBefThrottle, s.HasPBefThrottle = getFirst(rec, "In.p_AirBefThrottle", "ActualIn.p_AirBefThrottle")
 		s.TEngine, s.HasTEng = getFirst(rec, "ActualIn.T_Engine", "In.T_Engine")
 		s.TAirInl, s.HasTAir = getFirst(rec, "ActualIn.T_AirInlet", "In.T_AirInlet")
 		s.LimComp, s.HasLimC = getFirst(rec, "AirComp.LimComp")
