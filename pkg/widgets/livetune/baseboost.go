@@ -1401,7 +1401,9 @@ func FormatBaseBoostReport(res BaseBoostResult) string {
 			res.UsedDirectLimComp, res.UsedReconLimComp))
 	}
 	for _, w := range res.Warnings {
-		sb.WriteString("WARNING: " + w + "\n")
+		sb.WriteString("WARNING: ")
+		sb.WriteString(w)
+		sb.WriteByte('\n')
 	}
 	return sb.String()
 }

@@ -1660,7 +1660,9 @@ func FormatPIDReport(res PIDAnalysisResult) string {
 	if len(res.Warnings) > 0 {
 		sb.WriteString("\nWarnings:\n")
 		for _, w := range res.Warnings {
-			sb.WriteString("  ! " + w + "\n")
+			sb.WriteString("  ! ")
+			sb.WriteString(w)
+			sb.WriteByte('\n')
 		}
 	}
 
