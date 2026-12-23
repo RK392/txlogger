@@ -3,6 +3,8 @@ package presets
 import (
 	"encoding/json"
 	"maps"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -217,5 +219,171 @@ func TestLoadEmptyAndCorrupt(t *testing.T) {
 	app.Preferences().SetString("presets", "{not json")
 	if err := Load(app); err == nil {
 		t.Error("Load of a corrupt preference succeeded")
+	}
+}
+
+// TestTxpTuningPresetsDecodeAndMeetToolContracts validates the shipped T7
+// tuning .txp presets in presets/: clean JSON decode, unique complete symbols,
+// within T7 KWP 0xF0 limits (<= 60 slots, <= 255 payload bytes), exact byte
+// budgets, and complete coverage of every channel required by txlogger's
+// boost, fuel, injector, live-tune, and redundant-air tools.
+func TestTxpTuningPresetsDecodeAndMeetToolContracts(t *testing.T) {
+	cases := []struct {
+		file       string
+		wantCount  int
+		wantBytes  int
+		required   []string
+		disallowed []string
+	}{
+		{
+			file:      "T7_TuneBoost.txp",
+			wantCount: 30,
+			wantBytes: 60,
+			required: []string{
+				// BoostTuner required channels + LiveTune Boost + full EU0DF25O PWM sum
+				"ActualIn.n_Engine",
+				"Out.X_AccPedal",
+				"In.v_Vehicle",
+				"MAF.m_AirInlet",
+				"MAF.m_AirInletBoost",
+				"Boost.SetValue",
+				"Boost.AirMasterStatus",
+				"ECMStat.ST_ActiveAirDem",
+				"Out.PWM_BoostCntrl",
+				"BoostProt.RegConValue",
+				"BoostProt.PFac",
+				"BoostProt.IFac",
+				"BoostProt.DFac",
+				"BoostProt.LoadDiff",
+				"BoostProt.PWMCalc",
+				"BoostProt.ST_PWM2Perc",
+				"BoostProt.OffsetHighAlt",
+				"BoostProt.OffsetTemp",
+				"BoostProt.pwm_E85adj",
+				"BoostProt.NoiseReduction",
+				"BoostAdap.Adaption",
+				"ActualIn.p_AirInlet",
+				"In.p_AirBefThrottle",
+				"ActualIn.T_Engine",
+				"ActualIn.T_AirInlet",
+				"FCut.CutStatus",
+				"Out.CMD_Bypass",
+				"In.X_ActualGear",
+				"IgnProt.fi_Offset",
+				"KnkDetAdap.KnkCntCyl",
+			},
+			disallowed: []string{
+				"MissfAdap.MissfCntCyl",
+				"m_Request",
+			},
+		},
+		{
+			file:      "T7_TuneFuel.txp",
+			wantCount: 23,
+			wantBytes: 50,
+			required: []string{
+				// FuelAdjuster (CL+OL), InjectorAnalyzer, LiveTune Fuel, EU0DF25O fuel diagnostics
+				"ActualIn.n_Engine",
+				"Out.X_AccPedal",
+				"In.v_Vehicle",
+				"MAF.m_AirInlet",
+				"MAF.m_AirInletFuel",
+				"m_Request",
+				"ECMStat.ST_ActiveAirDem",
+				"ActualIn.p_AirInlet",
+				"Lambda.LambdaInt",
+				"Lambda.Status",
+				"AdpFuelAdap.MulFuelAdapt",
+				"E85.X_EthanolActual",
+				"BFuelProt.t_InjActual",
+				"FCut.CutStatus",
+				"TransProt.ActualFactor",
+				"Purge.m_AirPrg",
+				"ActualIn.U_Batt",
+				"ActualIn.T_Engine",
+				"ActualIn.T_AirInlet",
+				"In.X_ActualGear",
+				"IgnProt.fi_Offset",
+				"Out.fi_Ignition",
+				"KnkDetAdap.KnkCntCyl",
+			},
+			disallowed: []string{
+				"MissfAdap.MissfCntCyl",
+				"AdpFuelAdap.AddFuelAdapt",
+				"ECMStat.p_Diff",
+				"In.p_AirBefThrottle",
+				"Out.CMD_Bypass",
+			},
+		},
+		{
+			file:      "T7_RedundantAirMap.txp",
+			wantCount: 14,
+			wantBytes: 23,
+			required: []string{
+				"ActualIn.n_Engine",
+				"Out.X_AccPedal",
+				"MAFProt.LoadPointer",
+				"MAF.m_AirInlet",
+				"MAF.m_AirFromp_AirInlet",
+				"ActualIn.p_AirInlet",
+				"ActualIn.T_Engine",
+				"ActualIn.T_AirInlet",
+				"Purge.m_AirPrg",
+				"FCut.CutStatus",
+				"Trans.ST_Active",
+				"Out.CMD_Bypass",
+				"Fault.Q_AirInlet",
+				"Fault.p_AirInlet",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.file, func(t *testing.T) {
+			path := filepath.Join("..", "..", "presets", tc.file)
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			var syms []*symbol.Symbol
+			if err := json.Unmarshal(raw, &syms); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.file, err)
+			}
+			if len(syms) != tc.wantCount {
+				t.Fatalf("%s symbol count = %d, want %d", tc.file, len(syms), tc.wantCount)
+			}
+			if len(syms) > 60 {
+				t.Errorf("%s exceeds T7 0xF0 max 60 slots: %d", tc.file, len(syms))
+			}
+
+			seen := make(map[string]bool, len(syms))
+			totalBytes := 0
+			for _, s := range syms {
+				if s.Name == "" || s.Length == 0 || s.Correctionfactor == 0 || s.Address == 0 {
+					t.Errorf("%s has incomplete symbol %+v", tc.file, s)
+				}
+				if seen[s.Name] {
+					t.Errorf("%s lists %q more than once", tc.file, s.Name)
+				}
+				seen[s.Name] = true
+				totalBytes += int(s.Length)
+			}
+			if totalBytes > 255 {
+				t.Errorf("%s exceeds T7 0xF0 max 255 payload bytes: %d", tc.file, totalBytes)
+			}
+			if totalBytes != tc.wantBytes {
+				t.Errorf("%s total payload bytes = %d, want %d", tc.file, totalBytes, tc.wantBytes)
+			}
+			for _, req := range tc.required {
+				if !seen[req] {
+					t.Errorf("%s missing required symbol %q", tc.file, req)
+				}
+			}
+			for _, bad := range tc.disallowed {
+				if seen[bad] {
+					t.Errorf("%s should not include trimmed symbol %q", tc.file, bad)
+				}
+			}
+		})
 	}
 }
