@@ -104,6 +104,7 @@ func (mw *MainWindow) t7Menu() []MenuItem {
 		}},
 		{Name: "Boost", Children: []MenuItem{
 			{Name: "Calibrate Base Boost (P_LimTab & I_LimTab)...", Func: mw.openBaseBoostCalibrator},
+			{Name: "Analyze Boost PID (Logs)...", Func: mw.openBoostPIDAnalyzer},
 			{Name: "Boost regulation overview", Data: "BoostCal.RegMap|BoostCal.PMap|BoostCal.IMap|BoostCal.DMap"},
 			{Name: "Boost calibration", Data: "BoostCal.RegMap"},
 			{Name: "P-part load limit", Data: "BoostCal.P_LimTab"},

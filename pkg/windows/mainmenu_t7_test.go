@@ -40,6 +40,26 @@ func TestT7MenuIncludesSharedAxisCalibrationMaps(t *testing.T) {
 			t.Errorf("t7Menu placed %s under %q, want %q", sym, gotMenu, wantMenu)
 		}
 	}
+
+	// Verify Boost menu includes both Base Boost Calibrator and Boost PID Analyzer.
+	funcFound := make(map[string]string)
+	var walkNames func(parent string, list []MenuItem)
+	walkNames = func(parent string, list []MenuItem) {
+		for _, it := range list {
+			if it.Func != nil {
+				funcFound[it.Name] = parent
+			}
+			if len(it.Children) > 0 {
+				walkNames(it.Name, it.Children)
+			}
+		}
+	}
+	walkNames("", items)
+	for _, wantName := range []string{"Calibrate Base Boost (P_LimTab & I_LimTab)...", "Analyze Boost PID (Logs)..."} {
+		if gotMenu, ok := funcFound[wantName]; !ok || gotMenu != "Boost" {
+			t.Errorf("t7Menu missing %q under Boost (got %q, ok=%v)", wantName, gotMenu, ok)
+		}
+	}
 }
 
 type fakeMenuFW struct {
