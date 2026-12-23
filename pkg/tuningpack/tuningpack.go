@@ -18,6 +18,8 @@ import (
 	"time"
 
 	symbol "github.com/roffe/ecusymbol"
+	"github.com/roffe/txlogger/pkg/common"
+	_ "github.com/roffe/txlogger/pkg/ecuaxes"
 )
 
 // ExportFilter controls which symbols are included in a BinSnapshot.
@@ -163,9 +165,20 @@ func isCalibrationSymbol(sym *symbol.Symbol) bool {
 	return strings.Contains(sym.Name, "Cal.") || strings.HasSuffix(sym.Name, "!")
 }
 
+// cleanSymbolFloat64s returns sym's engineering-unit values with IEEE-754
+// decimal multiplication noise (such as 113 * 0.01 = 1.1300000000000001)
+// removed while preserving exact binary fractions.
+func cleanSymbolFloat64s(sym *symbol.Symbol) []float64 {
+	vals := sym.Float64s()
+	for i, v := range vals {
+		vals[i] = common.CleanScaledFloat(v, sym.Correctionfactor)
+	}
+	return vals
+}
+
 // symbolDimensions resolves (rows, cols, xAxis, yAxis) for sym.
 func symbolDimensions(ecuType symbol.ECUType, fw symbol.FirmwareFile, sym *symbol.Symbol) (rows, cols int, xAxis, yAxis *AxisSnapshot) {
-	vals := sym.Float64s()
+	vals := cleanSymbolFloat64s(sym)
 	n := len(vals)
 	if n == 0 {
 		return 0, 0, nil, nil
@@ -174,13 +187,13 @@ func symbolDimensions(ecuType symbol.ECUType, fw symbol.FirmwareFile, sym *symbo
 	var xVals, yVals []float64
 	if info.X != "" {
 		if sx := fw.GetByName(info.X); sx != nil {
-			xVals = sx.Float64s()
+			xVals = cleanSymbolFloat64s(sx)
 			xAxis = &AxisSnapshot{Name: info.X, Values: xVals}
 		}
 	}
 	if info.Y != "" {
 		if sy := fw.GetByName(info.Y); sy != nil {
-			yVals = sy.Float64s()
+			yVals = cleanSymbolFloat64s(sy)
 			yAxis = &AxisSnapshot{Name: info.Y, Values: yVals}
 		}
 	}
@@ -221,7 +234,7 @@ func SerializeTxloggerString(zData []float64, cols, rows int) string {
 					outX += 200
 				}
 			}
-			tokens = append(tokens, fmt.Sprintf("%d:%d:%g", outX, y, zData[idx]))
+			tokens = append(tokens, fmt.Sprintf("%d:%d:%s", outX, y, common.FormatCleanFloat(zData[idx])))
 		}
 	}
 	return strings.Join(tokens, ":~") + ":~"
@@ -381,7 +394,7 @@ func exportBinSnapshot(
 		if filter == FilterSelectedSymbols && !selected[sym.Name] {
 			continue
 		}
-		vals := sym.Float64s()
+		vals := cleanSymbolFloat64s(sym)
 		if len(vals) == 0 {
 			continue
 		}
@@ -485,8 +498,8 @@ func BuildDiffPatch(
 			continue
 		}
 
-		baseVals := baseSym.Float64s()
-		srcVals := srcSym.Float64s()
+		baseVals := cleanSymbolFloat64s(baseSym)
+		srcVals := cleanSymbolFloat64s(srcSym)
 		if len(srcVals) == 0 || len(srcVals) != len(baseVals) {
 			continue
 		}
@@ -709,7 +722,7 @@ func ValidatePatch(
 			res.Errors = append(res.Errors, fmt.Sprintf("%s: symbol is not stored in flash (length=%d, bytes=%d)", ch.Symbol, sym.Length, len(sym.Bytes())))
 			continue
 		}
-		oldVals := sym.Float64s()
+		oldVals := cleanSymbolFloat64s(sym)
 		rows, cols, _, _ := symbolDimensions(ecuType, fw, sym)
 		if rows*cols != len(oldVals) {
 			rows, cols = 1, len(oldVals)

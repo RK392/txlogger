@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"fyne.io/fyne/v2"
+	"github.com/roffe/txlogger/pkg/common"
 )
 
 func (mv *MapViewer) restoreSelectedValues() {
@@ -49,7 +50,7 @@ func (mv *MapViewer) copy() {
 				x += 200
 			}
 		}
-		copyString.WriteString(fmt.Sprintf("%d:%d:%g:"+copyPasteSeparator, x, y, mv.cfg.ZData[cell]))
+		copyString.WriteString(fmt.Sprintf("%d:%d:%s:"+copyPasteSeparator, x, y, common.FormatCleanFloat(mv.cfg.ZData[cell])))
 	}
 	fyne.CurrentApp().Clipboard().SetContent(copyString.String())
 }

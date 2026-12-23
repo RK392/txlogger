@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	symbol "github.com/roffe/ecusymbol"
+	_ "github.com/roffe/txlogger/pkg/ecuaxes"
 )
 
 // BoundsMode controls how values outside the original axis endpoints are

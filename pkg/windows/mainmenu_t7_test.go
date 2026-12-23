@@ -92,3 +92,37 @@ func TestRefreshOpenMapViewersUpdatesAxesAndZData(t *testing.T) {
 		t.Fatalf("unexpected SetAxes error: %v", err)
 	}
 }
+
+func TestCompareMapDataResolvesTorqueCalNomCorrMap2D(t *testing.T) {
+	col := symbol.NewCollection()
+	add := func(name string, typ uint8, vals []float64) {
+		s := &symbol.Symbol{Name: name, Type: typ, Correctionfactor: 1.0}
+		enc := s.EncodeFloat64s(vals)
+		s.Length = uint16(len(enc))
+		_ = s.SetData(enc)
+		col.Add(s)
+	}
+	xVals := make([]float64, 18)
+	for i := range xVals {
+		xVals[i] = float64(100 + i*75)
+	}
+	yVals := make([]float64, 16)
+	for i := range yVals {
+		yVals[i] = float64(700 + i*350)
+	}
+	zVals := make([]float64, 16*18)
+	add("TorqueCal.m_AirXSP", symbol.KONST, xVals)
+	add("TorqueCal.n_EngYSP", symbol.KONST, yVals)
+	add("TorqueCal.M_NomCorrMap", symbol.SIGNED|symbol.KONST, zVals)
+
+	ax, gotX, gotY, gotZ, _, _, _, err := compareMapData(&fakeMenuFW{Collection: col}, symbol.ECU_T7, "TorqueCal.M_NomCorrMap")
+	if err != nil {
+		t.Fatalf("compareMapData: %v", err)
+	}
+	if ax.X != "TorqueCal.m_AirXSP" || ax.Y != "TorqueCal.n_EngYSP" {
+		t.Errorf("axes = (%q, %q), want (TorqueCal.m_AirXSP, TorqueCal.n_EngYSP)", ax.X, ax.Y)
+	}
+	if len(gotX) != 18 || len(gotY) != 16 || len(gotZ) != 288 {
+		t.Errorf("dims = (%d x %d, len=%d), want (18 x 16, len=288)", len(gotX), len(gotY), len(gotZ))
+	}
+}

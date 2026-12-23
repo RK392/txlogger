@@ -1,6 +1,7 @@
 package mapviewer
 
 import (
+	"strings"
 	"testing"
 
 	"fyne.io/fyne/v2"
@@ -86,5 +87,30 @@ func TestSetAxesAndName(t *testing.T) {
 	}
 	if err := mv.SetAxes([]float64{1, 2}, nil); err == nil {
 		t.Errorf("expected length mismatch error from SetAxes")
+	}
+}
+
+func TestCopyEliminatesFloatNoise(t *testing.T) {
+	app := test.NewTempApp(t)
+	mv, err := New(&Config{
+		Name:       "BFuelCal.Map",
+		XData:      []float64{600, 900, 1050},
+		YData:      []float64{2400},
+		ZData:      []float64{float64(113) * 0.01, float64(700) * 0.001, float64(48) * 0.1},
+		ZPrecision: 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mv.selectedCells = []int{0, 1, 2}
+	mv.copy()
+
+	got := app.Clipboard().Content()
+	if strings.Contains(got, "000000") || strings.Contains(got, "999999") {
+		t.Fatalf("clipboard copy emitted float noise: %q", got)
+	}
+	want := "20:0:1.13:~1:0:0.7:~2:0:4.8:~"
+	if got != want {
+		t.Errorf("clipboard = %q, want %q", got, want)
 	}
 }

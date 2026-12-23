@@ -469,3 +469,34 @@ func TestRescalerWidgetSiblingsAndModeToggle(t *testing.T) {
 		t.Fatalf("unexpected applied callback args: z=%v sibs=%+v", appliedModeZ, appliedSibs)
 	}
 }
+
+func TestDiscoverSiblingsIncludesTorqueCalNomCorrMap(t *testing.T) {
+	col := symbol.NewCollection()
+	xAxis := []float64{200, 600, 1050, 1300}
+	yAxis := []float64{1000, 3000, 5000}
+	zVals := make([]float64, len(xAxis)*len(yAxis))
+	for i := range zVals {
+		zVals[i] = float64(50 + i*10)
+	}
+
+	addTestSym(col, "TorqueCal.m_AirXSP", 0x2000, symbol.KONST, 1.0, xAxis)
+	addTestSym(col, "TorqueCal.n_EngYSP", 0x2100, symbol.KONST, 1.0, yAxis)
+	addTestSym(col, "TorqueCal.M_NominalMap", 0x2200, symbol.SIGNED|symbol.KONST, 1.0, zVals)
+	addTestSym(col, "TorqueCal.M_NomCorrMap", 0x2400, symbol.SIGNED|symbol.KONST, 1.0, zVals)
+	fw := &fakeRescaleFW{Collection: col}
+
+	sibs := DiscoverSiblings(symbol.ECU_T7, fw, "TorqueCal.M_NominalMap", "TorqueCal.m_AirXSP", "TorqueCal.n_EngYSP")
+	var found *SiblingMap
+	for i := range sibs {
+		if sibs[i].Name == "TorqueCal.M_NomCorrMap" {
+			found = &sibs[i]
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("DiscoverSiblings did not find TorqueCal.M_NomCorrMap; got %+v", sibs)
+	}
+	if !found.SharesX || !found.SharesY || !found.Selected || found.IsAdaptation {
+		t.Errorf("unexpected TorqueCal.M_NomCorrMap sibling metadata: %+v", *found)
+	}
+}

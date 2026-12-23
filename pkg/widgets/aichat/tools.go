@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	symbol "github.com/roffe/ecusymbol"
+	_ "github.com/roffe/txlogger/pkg/ecuaxes"
 	"github.com/roffe/txlogger/pkg/ollama"
 )
 

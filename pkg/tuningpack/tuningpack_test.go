@@ -569,3 +569,191 @@ func TestCoreTuningPrefixesCoversAllSharedAxisCalibrationMaps(t *testing.T) {
 		}
 	}
 }
+
+// TestTorqueCalNomCorrMapExportsAs2D verifies that TorqueCal.M_NomCorrMap
+// resolves its T7 16x18 axes (TorqueCal.m_AirXSP x TorqueCal.n_EngYSP) in both
+// ExportBinSnapshot and BuildDiffPatch, and round-trips through ValidatePatch.
+func TestTorqueCalNomCorrMapExportsAs2D(t *testing.T) {
+	buildFW := func(corrVal float64) *fakeFW {
+		fw := newFakeT7FW()
+		add := func(name string, addr uint32, typ uint8, cf float64, vals []float64) {
+			s := &symbol.Symbol{
+				Name:             name,
+				Address:          addr,
+				Type:             typ,
+				Correctionfactor: cf,
+			}
+			enc := s.EncodeFloat64s(vals)
+			s.Length = uint16(len(enc))
+			_ = s.SetData(enc)
+			copy(fw.raw[addr:], enc)
+			fw.Add(s)
+		}
+		xAxis := make([]float64, 18)
+		for i := range xAxis {
+			xAxis[i] = float64(100 + i*75)
+		}
+		yAxis := make([]float64, 16)
+		for i := range yAxis {
+			yAxis[i] = float64(700 + i*350)
+		}
+		nomCorr := make([]float64, 16*18)
+		for i := range nomCorr {
+			nomCorr[i] = corrVal + float64(i%18)
+		}
+		add("TorqueCal.m_AirXSP", 0x12000, symbol.KONST, 1.0, xAxis)
+		add("TorqueCal.n_EngYSP", 0x12100, symbol.KONST, 1.0, yAxis)
+		add("TorqueCal.M_NomCorrMap", 0x12200, symbol.SIGNED|symbol.KONST, 1.0, nomCorr)
+		return fw
+	}
+
+	baseFW := buildFW(10)
+	srcFW := buildFW(15)
+
+	snap, err := ExportBinSnapshot(symbol.ECU_T7, srcFW, "test.bin", srcFW.Bytes(), FilterCoreTuningMaps)
+	if err != nil {
+		t.Fatalf("ExportBinSnapshot: %v", err)
+	}
+	var foundSnap *SymbolSnapshot
+	for i := range snap.Symbols {
+		if snap.Symbols[i].Name == "TorqueCal.M_NomCorrMap" {
+			foundSnap = &snap.Symbols[i]
+			break
+		}
+	}
+	if foundSnap == nil {
+		t.Fatal("TorqueCal.M_NomCorrMap missing from CoreTuningMaps snapshot")
+	}
+	if foundSnap.Type != "2D" || foundSnap.Rows != 16 || foundSnap.Cols != 18 {
+		t.Fatalf("snapshot TorqueCal.M_NomCorrMap shape = (%s, %dx%d), want (2D, 16x18)", foundSnap.Type, foundSnap.Rows, foundSnap.Cols)
+	}
+	if foundSnap.XAxis == nil || foundSnap.XAxis.Name != "TorqueCal.m_AirXSP" {
+		t.Errorf("XAxis = %+v, want TorqueCal.m_AirXSP", foundSnap.XAxis)
+	}
+	if foundSnap.YAxis == nil || foundSnap.YAxis.Name != "TorqueCal.n_EngYSP" {
+		t.Errorf("YAxis = %+v, want TorqueCal.n_EngYSP", foundSnap.YAxis)
+	}
+
+	patch, err := BuildDiffPatch(symbol.ECU_T7, baseFW, srcFW, baseFW.Bytes(), "nomcorr diff")
+	if err != nil {
+		t.Fatalf("BuildDiffPatch: %v", err)
+	}
+	var foundChange *PatchChange
+	for i := range patch.Changes {
+		if patch.Changes[i].Symbol == "TorqueCal.M_NomCorrMap" {
+			foundChange = &patch.Changes[i]
+			break
+		}
+	}
+	if foundChange == nil {
+		t.Fatal("TorqueCal.M_NomCorrMap missing from BuildDiffPatch")
+	}
+	var grid [][]float64
+	if err := json.Unmarshal(foundChange.Values, &grid); err != nil {
+		t.Fatalf("expected 2D values array for TorqueCal.M_NomCorrMap: %v", err)
+	}
+	if len(grid) != 16 || len(grid[0]) != 18 {
+		t.Fatalf("diff patch grid = %dx%d, want 16x18", len(grid), len(grid[0]))
+	}
+	// Verify txlogger_string uses 2D coordinates (18 cols x 16 rows) and round-trips.
+	if _, err := ParseTxloggerString(foundChange.TxloggerString, 18, 16); err != nil {
+		t.Fatalf("ParseTxloggerString(18x16) failed: %v", err)
+	}
+	val := ValidatePatch(symbol.ECU_T7, baseFW, baseFW.Bytes(), patch)
+	if len(val.Errors) > 0 {
+		t.Fatalf("ValidatePatch errors: %v", val.Errors)
+	}
+	if len(val.Changes) != 1 || val.Changes[0].Rows != 16 || val.Changes[0].Cols != 18 {
+		t.Fatalf("validated change = %+v, want 16x18", val.Changes)
+	}
+}
+
+// TestNoFloatFormattingNoiseInExports verifies that IEEE-754 multiplication
+// artifacts (such as 113*0.01 = 1.1300000000000001 or 700*0.001 = 0.7000000000000001)
+// never appear in txlogger_string or marshaled JSON values for snapshots or diff patches.
+func TestNoFloatFormattingNoiseInExports(t *testing.T) {
+	// Direct SerializeTxloggerString check on raw noisy IEEE-754 floats.
+	noisy := []float64{
+		float64(113) * 0.01,
+		float64(94) * 0.01,
+		float64(48) * 0.1,
+		float64(700) * 0.001,
+		float64(1003) * 0.001,
+		float64(1400) * 0.001,
+	}
+	s := SerializeTxloggerString(noisy, 3, 2)
+	if strings.Contains(s, "000000") || strings.Contains(s, "999999") {
+		t.Fatalf("SerializeTxloggerString emitted float noise: %q", s)
+	}
+	for _, want := range []string{":1.13:~", ":0.94:~", ":4.8:~", ":0.7:~", ":1.003:~", ":1.4:~"} {
+		if !strings.Contains(s, want) {
+			t.Errorf("SerializeTxloggerString(%q) missing clean value %q", s, want)
+		}
+	}
+
+	// End-to-end ExportBinSnapshot and BuildDiffPatch check across CF=0.01, 0.1, 0.001.
+	buildFW := func(bfRaw []int, ignRaw []int, knkRaw []int, loadRaw []int) *fakeFW {
+		fw := newFakeT7FW()
+		addInts := func(name string, addr uint32, typ uint8, cf float64, raw []int) {
+			sym := &symbol.Symbol{
+				Name:             name,
+				Address:          addr,
+				Type:             typ,
+				Correctionfactor: cf,
+			}
+			enc := sym.EncodeInts(raw)
+			sym.Length = uint16(len(enc))
+			_ = sym.SetData(enc)
+			copy(fw.raw[addr:], enc)
+			fw.Add(sym)
+		}
+		// Override BFuelCal.Map (2x2) with noisy CF=0.01 values.
+		addInts("BFuelCal.Map", 0x10020, symbol.KONST, 0.01, bfRaw)
+		addInts("IgnNormCal.GasMap", 0x12000, symbol.SIGNED|symbol.KONST, 0.1, ignRaw)
+		addInts("KnkFuelCal.EnrichmentMap", 0x12100, symbol.KONST, 0.001, knkRaw)
+		addInts("MAFCal.LoadYSP", 0x12200, symbol.KONST, 0.001, loadRaw)
+		return fw
+	}
+
+	baseFW := buildFW(
+		[]int{100, 100, 100, 100},
+		[]int{10, 10, 10, 10},
+		[]int{1000, 1000, 1000, 1000},
+		[]int{500, 1000},
+	)
+	srcFW := buildFW(
+		[]int{94, 95, 113, 115},
+		[]int{14, 34, 38, 48},
+		[]int{1003, 1015, 1150, 1200},
+		[]int{700, 1400},
+	)
+
+	snap, err := ExportBinSnapshot(symbol.ECU_T7, srcFW, "noisy.bin", srcFW.Bytes(), FilterAllCalibration)
+	if err != nil {
+		t.Fatalf("ExportBinSnapshot: %v", err)
+	}
+	snapJSON, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal snapshot: %v", err)
+	}
+	if strings.Contains(string(snapJSON), "0000000") || strings.Contains(string(snapJSON), "9999999") {
+		t.Fatalf("ExportBinSnapshot JSON contains float noise:\n%s", snapJSON)
+	}
+
+	patch, err := BuildDiffPatch(symbol.ECU_T7, baseFW, srcFW, baseFW.Bytes(), "noisy diff")
+	if err != nil {
+		t.Fatalf("BuildDiffPatch: %v", err)
+	}
+	patchJSON, err := json.MarshalIndent(patch, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal patch: %v", err)
+	}
+	if strings.Contains(string(patchJSON), "0000000") || strings.Contains(string(patchJSON), "9999999") {
+		t.Fatalf("BuildDiffPatch JSON contains float noise:\n%s", patchJSON)
+	}
+	for _, want := range []string{"1.13", "0.94", "4.8", "3.4", "1.003", "0.7", "1.4"} {
+		if !strings.Contains(string(patchJSON), want) {
+			t.Errorf("BuildDiffPatch JSON missing clean value %q", want)
+		}
+	}
+}
