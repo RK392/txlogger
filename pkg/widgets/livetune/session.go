@@ -281,6 +281,74 @@ func (s *Session) UploadSymbolWithRetry(symbolName string, payload []byte, maxRe
 	return fmt.Errorf("upload %s failed after %d attempts: %w", symbolName, totalAttempts, lastErr)
 }
 
+// WriteRuntimeSRAMWithRetry writes temporary runtime control bytes directly to
+// T7 SRAM with retry backoff WITHOUT modifying shadow_bin (so transient test
+// overrides such as BoostCal.ST_Enable=0 or BoostProt.PWMCalc=20 are never
+// persisted into a flashable shadow .bin). When allowDisarmed is true, the
+// write is permitted even if live tuning writes are disarmed (used for safety
+// restores).
+func (s *Session) WriteRuntimeSRAMWithRetry(symbolName string, payload []byte, maxRetries int, retryDelaysMS []int, allowDisarmed bool) error {
+	s.mu.Lock()
+	if s.disarmed && !allowDisarmed {
+		s.mu.Unlock()
+		return fmt.Errorf("live SRAM writes are disarmed")
+	}
+	if s.shadowFW == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("no shadow binary loaded")
+	}
+	if s.writer == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("no active ECU connection for SRAM write")
+	}
+	sym := s.shadowFW.GetByName(symbolName)
+	if sym == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("symbol %s not found in loaded binary", symbolName)
+	}
+	addr, err := ResolveSRAMAddress(sym)
+	if err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if len(payload) != int(sym.Length) {
+		s.mu.Unlock()
+		return fmt.Errorf("symbol %s payload length %d != expected %d", symbolName, len(payload), sym.Length)
+	}
+	writer := s.writer
+	sleepFn := s.sleepFn
+	logFn := s.logFn
+	s.mu.Unlock()
+
+	if maxRetries < 0 {
+		maxRetries = DefaultMaxRetries
+	}
+	if len(retryDelaysMS) == 0 {
+		retryDelaysMS = DefaultRetryDelaysMS
+	}
+
+	var lastErr error
+	totalAttempts := maxRetries + 1
+	for attempt := 0; attempt < totalAttempts; attempt++ {
+		if err := writer.SetRAM(addr, payload); err == nil {
+			logFn(fmt.Sprintf("[RUNTIME ACK] %s @ 0x%08X (%d bytes) (attempt %d/%d)",
+				symbolName, addr, len(payload), attempt+1, totalAttempts))
+			return nil
+		} else {
+			lastErr = err
+			logFn(fmt.Sprintf("[RUNTIME RETRY %d/%d] %s @ 0x%08X failed: %v",
+				attempt+1, totalAttempts, symbolName, addr, err))
+			if attempt < maxRetries {
+				delayMS := retryDelaysMS[min(attempt, len(retryDelaysMS)-1)]
+				if delayMS > 0 && sleepFn != nil {
+					sleepFn(time.Duration(delayMS) * time.Millisecond)
+				}
+			}
+		}
+	}
+	return fmt.Errorf("runtime SRAM write %s failed after %d attempts: %w", symbolName, totalAttempts, lastErr)
+}
+
 // UploadFloat64sWithBounds encodes values for symbolName (enforcing BFuelCal /
 // BoostCal bounds & per-step clamps automatically) and uploads to SRAM.
 func (s *Session) UploadFloat64sWithBounds(symbolName string, proposed []float64) error {

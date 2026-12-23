@@ -237,17 +237,19 @@ func TestTxpTuningPresetsDecodeAndMeetToolContracts(t *testing.T) {
 	}{
 		{
 			file:      "T7_TuneBoost.txp",
-			wantCount: 30,
-			wantBytes: 60,
+			wantCount: 32,
+			wantBytes: 63,
 			required: []string{
-				// BoostTuner required channels + LiveTune Boost + full EU0DF25O PWM sum
+				// BoostTuner required channels + LiveTune Boost + Base Boost Calibrator + full EU0DF25O PWM sum
 				"ActualIn.n_Engine",
 				"Out.X_AccPedal",
 				"In.v_Vehicle",
 				"MAF.m_AirInlet",
 				"MAF.m_AirInletBoost",
 				"Boost.SetValue",
-				"Boost.AirMasterStatus",
+				"AirComp.LimComp",
+				"BoostProt.ST_PPartEnable",
+				"BoostProt.ST_IPartEnable",
 				"ECMStat.ST_ActiveAirDem",
 				"Out.PWM_BoostCntrl",
 				"BoostProt.RegConValue",
@@ -275,6 +277,7 @@ func TestTxpTuningPresetsDecodeAndMeetToolContracts(t *testing.T) {
 			disallowed: []string{
 				"MissfAdap.MissfCntCyl",
 				"m_Request",
+				"Boost.AirMasterStatus",
 			},
 		},
 		{

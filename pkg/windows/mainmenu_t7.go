@@ -103,8 +103,11 @@ func (mw *MainWindow) t7Menu() []MenuItem {
 			{Name: "Knock sound reduction", Data: "KnkSoundRedCal.fi_OffsMap"},
 		}},
 		{Name: "Boost", Children: []MenuItem{
+			{Name: "Calibrate Base Boost (P_LimTab & I_LimTab)...", Func: mw.openBaseBoostCalibrator},
 			{Name: "Boost regulation overview", Data: "BoostCal.RegMap|BoostCal.PMap|BoostCal.IMap|BoostCal.DMap"},
 			{Name: "Boost calibration", Data: "BoostCal.RegMap"},
+			{Name: "P-part load limit", Data: "BoostCal.P_LimTab"},
+			{Name: "I-part load limit", Data: "BoostCal.I_LimTab"},
 			{Name: "P factor", Data: "BoostCal.PMap"},
 			{Name: "I factor", Data: "BoostCal.IMap"},
 			{Name: "D factor", Data: "BoostCal.DMap"},

@@ -69,10 +69,32 @@
     "Correctionfactor": 1
   },
   {
-    "Name": "Boost.AirMasterStatus",
-    "Number": 802,
+    "Name": "AirComp.LimComp",
+    "Number": 9,
     "SramOffset": 0,
-    "Address": 15776252,
+    "Address": 15789918,
+    "Length": 2,
+    "Mask": 0,
+    "Type": 32,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  },
+  {
+    "Name": "BoostProt.ST_PPartEnable",
+    "Number": 809,
+    "SramOffset": 0,
+    "Address": 15776262,
+    "Length": 1,
+    "Mask": 0,
+    "Type": 36,
+    "ExtendedType": 0,
+    "Correctionfactor": 1
+  },
+  {
+    "Name": "BoostProt.ST_IPartEnable",
+    "Number": 808,
+    "SramOffset": 0,
+    "Address": 15776261,
     "Length": 1,
     "Mask": 0,
     "Type": 36,
