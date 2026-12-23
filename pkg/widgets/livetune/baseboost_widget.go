@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"fyne.io/fyne/v2"
@@ -60,6 +61,7 @@ type BaseBoostWidget struct {
 	bbCfg   BaseBoostConfig
 
 	mu             sync.Mutex
+	ioBusy         atomic.Bool // prevents overlapping async SRAM Engage/Restore/Upload calls
 	mapData        *BaseBoostMapData
 	liveSample     BaseBoostSample
 	offlineSamples []BaseBoostSample
@@ -193,12 +195,10 @@ func (w *BaseBoostWidget) Close() {
 	w.mu.Unlock()
 
 	if w.lock.IsEngaged() {
-		w.refreshWriter()
-		if err := w.lock.Restore(); err != nil {
-			w.appendConsole("CRITICAL: Failed to restore normal boost on close: " + err.Error())
-		} else {
-			w.appendConsole("Restored BoostCal.ST_Enable=1 and BoostCal.EnableBoostAdap=1 on close.")
-		}
+		go func() {
+			w.refreshWriter()
+			_ = w.lock.Restore()
+		}()
 	}
 	if wasActive && playAutoTuneStopSound != nil {
 		go playAutoTuneStopSound()
@@ -498,30 +498,37 @@ func (w *BaseBoostWidget) toggleAuto() {
 }
 
 func (w *BaseBoostWidget) startAuto() {
-	w.refreshWriter()
-	w.session.Arm()
-	w.appendConsole("Engaging Base Boost Lock (EnableBoostAdap=0, ST_Enable=0, PWMCalc=20 [2.0%], ST_PWM2Perc=0)...")
-	if err := w.lock.Engage(); err != nil {
-		w.appendConsole("FAILED to engage Base Boost Lock: " + err.Error())
-		if w.cfg.ParentWindow != nil {
-			dialog.ShowError(err, w.cfg.ParentWindow)
-		}
-		w.refreshUI()
+	if !w.ioBusy.CompareAndSwap(false, true) {
+		w.appendConsole("SRAM operation already in progress...")
 		return
 	}
-	w.mu.Lock()
-	w.offlineSamples = nil
-	w.loadedLogs = nil
-	w.auto.Start(w.bbCfg)
-	w.result = ComputeBaseBoostCalibration(w.mapData, nil, w.bbCfg, w.gate)
-	w.mu.Unlock()
+	w.appendConsole("Engaging Base Boost Lock (EnableBoostAdap=0, ST_Enable=0, PWMCalc=20 [2.0%], ST_PWM2Perc=0)...")
+	go func() {
+		defer w.ioBusy.Store(false)
+		w.refreshWriter()
+		w.session.Arm()
+		if err := w.lock.Engage(); err != nil {
+			w.appendConsole("FAILED to engage Base Boost Lock: " + err.Error())
+			if w.cfg.ParentWindow != nil {
+				fyne.Do(func() { dialog.ShowError(err, w.cfg.ParentWindow) })
+			}
+			w.refreshUI()
+			return
+		}
+		w.mu.Lock()
+		w.offlineSamples = nil
+		w.loadedLogs = nil
+		w.auto.Start(w.bbCfg)
+		w.result = ComputeBaseBoostCalibration(w.mapData, nil, w.bbCfg, w.gate)
+		w.mu.Unlock()
 
-	w.appendConsole("Base Boost Lock VERIFIED (PWM=2.0%). Perform 1–2 full-throttle pulls across 2000–5800 RPM.")
-	if playAutoTuneStartSound != nil {
-		go playAutoTuneStartSound()
-	}
-	w.announceVoice("Base boost calibration started. Boost locked to base pressure. Do a full throttle pull.")
-	w.refreshUI()
+		w.appendConsole("Base Boost Lock VERIFIED (PWM=2.0%). Perform 1–2 full-throttle pulls across 2000–5800 RPM.")
+		if playAutoTuneStartSound != nil {
+			go playAutoTuneStartSound()
+		}
+		w.announceVoice("Base boost calibration started. Boost locked to base pressure. Do a full throttle pull.")
+		w.refreshUI()
+	}()
 }
 
 func (w *BaseBoostWidget) stopAndRestore(reason string) {
@@ -534,15 +541,18 @@ func (w *BaseBoostWidget) stopAndRestore(reason string) {
 		w.appendConsole(reason)
 	}
 	if w.lock.IsEngaged() {
-		w.refreshWriter()
-		if err := w.lock.Restore(); err != nil {
-			w.appendConsole("CRITICAL: Failed to restore BoostCal.ST_Enable=1: " + err.Error())
-			if w.cfg.ParentWindow != nil {
-				dialog.ShowError(err, w.cfg.ParentWindow)
+		go func() {
+			w.refreshWriter()
+			if err := w.lock.Restore(); err != nil {
+				w.appendConsole("CRITICAL: Failed to restore BoostCal.ST_Enable=1: " + err.Error())
+				if w.cfg.ParentWindow != nil {
+					fyne.Do(func() { dialog.ShowError(err, w.cfg.ParentWindow) })
+				}
+			} else {
+				w.appendConsole("Normal boost RESTORED (BoostCal.ST_Enable=1, BoostCal.EnableBoostAdap=1 verified).")
 			}
-		} else {
-			w.appendConsole("Normal boost RESTORED (BoostCal.ST_Enable=1, BoostCal.EnableBoostAdap=1 verified).")
-		}
+			w.refreshUI()
+		}()
 	}
 	if wasActive {
 		if playAutoTuneStopSound != nil {
@@ -554,26 +564,36 @@ func (w *BaseBoostWidget) stopAndRestore(reason string) {
 }
 
 func (w *BaseBoostWidget) toggleManualLock() {
-	w.refreshWriter()
-	if w.lock.IsEngaged() {
-		if err := w.lock.Restore(); err != nil {
-			w.appendConsole("Restore normal boost failed: " + err.Error())
-		} else {
-			w.appendConsole("Normal boost RESTORED (ST_Enable=1).")
-		}
-		w.refreshUI()
+	if !w.ioBusy.CompareAndSwap(false, true) {
+		w.appendConsole("SRAM operation already in progress...")
 		return
 	}
-	w.session.Arm()
-	if err := w.lock.Engage(); err != nil {
-		w.appendConsole("Manual Base Boost Lock failed: " + err.Error())
-		if w.cfg.ParentWindow != nil {
-			dialog.ShowError(err, w.cfg.ParentWindow)
+	go func() {
+		defer w.ioBusy.Store(false)
+		w.refreshWriter()
+		if w.lock.IsEngaged() {
+			if err := w.lock.Restore(); err != nil {
+				w.appendConsole("Restore normal boost failed: " + err.Error())
+				if w.cfg.ParentWindow != nil {
+					fyne.Do(func() { dialog.ShowError(err, w.cfg.ParentWindow) })
+				}
+			} else {
+				w.appendConsole("Normal boost RESTORED (ST_Enable=1).")
+			}
+			w.refreshUI()
+			return
 		}
-	} else {
-		w.appendConsole("Manual Base Boost Lock ENGAGED (ST_Enable=0, PWMCalc=20 [2.0%]).")
-	}
-	w.refreshUI()
+		w.session.Arm()
+		if err := w.lock.Engage(); err != nil {
+			w.appendConsole("Manual Base Boost Lock failed: " + err.Error())
+			if w.cfg.ParentWindow != nil {
+				fyne.Do(func() { dialog.ShowError(err, w.cfg.ParentWindow) })
+			}
+		} else {
+			w.appendConsole("Manual Base Boost Lock ENGAGED (ST_Enable=0, PWMCalc=20 [2.0%]).")
+		}
+		w.refreshUI()
+	}()
 }
 
 func (w *BaseBoostWidget) handleAutoEvent(ev *BaseBoostAutoEvent) {
@@ -636,36 +656,43 @@ func (w *BaseBoostWidget) handleAutoEvent(ev *BaseBoostAutoEvent) {
 }
 
 func (w *BaseBoostWidget) finishAndUploadNow() {
-	w.mu.Lock()
-	gen := w.auto.Generation()
-	samples := w.activeSamplesLocked()
-	md := w.mapData
-	cfg := w.bbCfg
-	gate := w.gate
-	w.mu.Unlock()
-
-	res := ComputeBaseBoostCalibration(md, samples, cfg, gate)
-	w.mu.Lock()
-	w.result = res
-	w.mu.Unlock()
-
-	if res.UpdatedBins == 0 {
-		w.appendConsole("No RPM breakpoints met minimum hit count yet; restoring normal boost without modifying P/I tables.")
-		w.stopAndRestore("")
+	if !w.ioBusy.CompareAndSwap(false, true) {
+		w.appendConsole("SRAM operation already in progress...")
 		return
 	}
-	if err := w.uploadTablesAndRestore(res, gen); err != nil {
-		w.appendConsole("Upload & restore failed: " + err.Error())
-		if w.cfg.ParentWindow != nil {
-			dialog.ShowError(err, w.cfg.ParentWindow)
+	go func() {
+		defer w.ioBusy.Store(false)
+		w.mu.Lock()
+		gen := w.auto.Generation()
+		samples := w.activeSamplesLocked()
+		md := w.mapData
+		cfg := w.bbCfg
+		gate := w.gate
+		w.mu.Unlock()
+
+		res := ComputeBaseBoostCalibration(md, samples, cfg, gate)
+		w.mu.Lock()
+		w.result = res
+		w.mu.Unlock()
+
+		if res.UpdatedBins == 0 {
+			w.appendConsole("No RPM breakpoints met minimum hit count yet; restoring normal boost without modifying P/I tables.")
+			w.stopAndRestore("")
+			return
 		}
+		if err := w.uploadTablesAndRestore(res, gen); err != nil {
+			w.appendConsole("Upload & restore failed: " + err.Error())
+			if w.cfg.ParentWindow != nil {
+				fyne.Do(func() { dialog.ShowError(err, w.cfg.ParentWindow) })
+			}
+			w.refreshUI()
+			return
+		}
+		w.mu.Lock()
+		w.auto.MarkComplete(gen)
+		w.mu.Unlock()
 		w.refreshUI()
-		return
-	}
-	w.mu.Lock()
-	w.auto.MarkComplete(gen)
-	w.mu.Unlock()
-	w.refreshUI()
+	}()
 }
 
 func (w *BaseBoostWidget) uploadTablesAndRestore(res BaseBoostResult, _ uint64) error {
@@ -860,31 +887,38 @@ func (w *BaseBoostWidget) exportPatchJSON() {
 }
 
 func (w *BaseBoostWidget) revertAll() {
+	if !w.ioBusy.CompareAndSwap(false, true) {
+		w.appendConsole("SRAM operation already in progress...")
+		return
+	}
 	w.mu.Lock()
 	w.auto.Stop()
 	w.mu.Unlock()
 
-	w.refreshWriter()
-	var errs []string
-	if w.lock.IsEngaged() {
-		if err := w.lock.Restore(); err != nil {
+	go func() {
+		defer w.ioBusy.Store(false)
+		w.refreshWriter()
+		var errs []string
+		if w.lock.IsEngaged() {
+			if err := w.lock.Restore(); err != nil {
+				errs = append(errs, err.Error())
+			}
+		}
+		if err := w.session.RevertAllToFlash(); err != nil {
 			errs = append(errs, err.Error())
 		}
-	}
-	if err := w.session.RevertAllToFlash(); err != nil {
-		errs = append(errs, err.Error())
-	}
-	if md, err := LoadBaseBoostMapData(w.session.ShadowFW()); err == nil {
-		w.mu.Lock()
-		w.mapData = md
-		w.mu.Unlock()
-	}
-	if len(errs) > 0 {
-		w.appendConsole("Revert errors: " + strings.Join(errs, "; "))
-	} else {
-		w.appendConsole("Reverted all modified maps to original flash bytes and restored normal boost.")
-	}
-	w.recomputeFromCurrentSamples()
+		if md, err := LoadBaseBoostMapData(w.session.ShadowFW()); err == nil {
+			w.mu.Lock()
+			w.mapData = md
+			w.mu.Unlock()
+		}
+		if len(errs) > 0 {
+			w.appendConsole("Revert errors: " + strings.Join(errs, "; "))
+		} else {
+			w.appendConsole("Reverted all modified maps to original flash bytes and restored normal boost.")
+		}
+		w.recomputeFromCurrentSamples()
+	}()
 }
 
 func (w *BaseBoostWidget) refreshUI() {

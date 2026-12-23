@@ -378,12 +378,13 @@ func (s *Session) UploadFloat64sWithBounds(symbolName string, proposed []float64
 	return s.UploadSymbolWithRetry(symbolName, payload, DefaultMaxRetries, DefaultRetryDelaysMS)
 }
 
-// VerifySRAMBytes reads back symbolName from ECU SRAM via GetRAM and verifies
-// the returned bytes match expected verbatim.
+// VerifySRAMBytes reads back symbolName from ECU SRAM via GetRAM (with retry on
+// transient read/busy errors) and verifies the returned bytes match expected verbatim.
 func (s *Session) VerifySRAMBytes(symbolName string, expected []byte) error {
 	s.mu.Lock()
 	fw := s.shadowFW
 	writer := s.writer
+	sleepFn := s.sleepFn
 	logFn := s.logFn
 	s.mu.Unlock()
 
@@ -401,9 +402,26 @@ func (s *Session) VerifySRAMBytes(symbolName string, expected []byte) error {
 	if err != nil {
 		return err
 	}
-	got, err := writer.GetRAM(addr, uint32(len(expected)))
-	if err != nil {
-		return fmt.Errorf("readback %s @ 0x%08X failed: %w", symbolName, addr, err)
+
+	var got []byte
+	var lastErr error
+	totalAttempts := DefaultMaxRetries + 1
+	for attempt := 0; attempt < totalAttempts; attempt++ {
+		got, lastErr = writer.GetRAM(addr, uint32(len(expected)))
+		if lastErr == nil {
+			break
+		}
+		logFn(fmt.Sprintf("[VERIFY RETRY %d/%d] %s @ 0x%08X readback failed: %v",
+			attempt+1, totalAttempts, symbolName, addr, lastErr))
+		if attempt < DefaultMaxRetries && sleepFn != nil {
+			delayMS := DefaultRetryDelaysMS[min(attempt, len(DefaultRetryDelaysMS)-1)]
+			if delayMS > 0 {
+				sleepFn(time.Duration(delayMS) * time.Millisecond)
+			}
+		}
+	}
+	if lastErr != nil {
+		return fmt.Errorf("readback %s @ 0x%08X failed: %w", symbolName, addr, lastErr)
 	}
 	if !bytes.Equal(got, expected) {
 		return fmt.Errorf("readback mismatch for %s @ 0x%08X (got %d bytes, expected %d)", symbolName, addr, len(got), len(expected))

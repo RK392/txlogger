@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -429,6 +430,157 @@ func TestLoadBaseBoostSamplesFromCSV(t *testing.T) {
 	}
 	if !rows[0].HasLimC || rows[0].LimComp != 1100 || !rows[0].HasSTPPart || rows[0].STPPart != 1 || !rows[0].HasSTIPart || rows[0].STIPart != 1 {
 		t.Errorf("parsed row[0] missing expected fields: %+v", rows[0])
+	}
+}
+
+// loggerLoopRAMWriter simulates T7Client's single-goroutine logger loop:
+// every frame calls onFrame() (which invokes lock.IsEngaged(), matching
+// BaseBoostWidget's ebus TOPIC_FRAME handler) BEFORE servicing SetRAM/GetRAM
+// requests from 1-slot buffered channels. Holding a mutex shared with
+// IsEngaged() across SetRAM/GetRAM immediately deadlocks this harness.
+type loggerLoopRAMWriter struct {
+	writeCh chan struct {
+		addr uint32
+		data []byte
+		done chan error
+	}
+	readCh chan struct {
+		addr   uint32
+		length uint32
+		done   chan struct {
+			data []byte
+			err  error
+		}
+	}
+	stopCh chan struct{}
+	ram    map[uint32][]byte
+}
+
+func newLoggerLoopRAMWriter(onFrame func()) *loggerLoopRAMWriter {
+	w := &loggerLoopRAMWriter{
+		writeCh: make(chan struct {
+			addr uint32
+			data []byte
+			done chan error
+		}, 1),
+		readCh: make(chan struct {
+			addr   uint32
+			length uint32
+			done   chan struct {
+				data []byte
+				err  error
+			}
+		}, 1),
+		stopCh: make(chan struct{}),
+		ram:    make(map[uint32][]byte),
+	}
+	go func() {
+		for {
+			// Run the synchronous TOPIC_FRAME callback on the logger goroutine
+			// before draining SRAM read/write requests (exact T7Client pattern).
+			if onFrame != nil {
+				onFrame()
+			}
+			select {
+			case <-w.stopCh:
+				return
+			case req := <-w.writeCh:
+				buf := make([]byte, len(req.data))
+				copy(buf, req.data)
+				w.ram[req.addr] = buf
+				req.done <- nil
+			case req := <-w.readCh:
+				buf := make([]byte, req.length)
+				if cur, ok := w.ram[req.addr]; ok {
+					copy(buf, cur)
+				}
+				req.done <- struct {
+					data []byte
+					err  error
+				}{data: buf}
+			default:
+				time.Sleep(1 * time.Millisecond)
+			}
+		}
+	}()
+	return w
+}
+
+func (w *loggerLoopRAMWriter) Close() { close(w.stopCh) }
+
+func (w *loggerLoopRAMWriter) SetRAM(addr uint32, data []byte) error {
+	done := make(chan error, 1)
+	select {
+	case w.writeCh <- struct {
+		addr uint32
+		data []byte
+		done chan error
+	}{addr: addr, data: data, done: done}:
+	default:
+		return fmt.Errorf("busy")
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(2 * time.Second):
+		return fmt.Errorf("RAM read timeout")
+	}
+}
+
+func (w *loggerLoopRAMWriter) GetRAM(addr uint32, length uint32) ([]byte, error) {
+	done := make(chan struct {
+		data []byte
+		err  error
+	}, 1)
+	select {
+	case w.readCh <- struct {
+		addr   uint32
+		length uint32
+		done   chan struct {
+			data []byte
+			err  error
+		}
+	}{addr: addr, length: length, done: done}:
+	default:
+		return nil, fmt.Errorf("busy")
+	}
+	select {
+	case r := <-done:
+		return r.data, r.err
+	case <-time.After(2 * time.Second):
+		return nil, fmt.Errorf("RAM read timeout")
+	}
+}
+
+func TestBaseBoostLockDoesNotDeadlockWithLiveFrameCallback(t *testing.T) {
+	fw := makeBaseBoostMockFW()
+	sess := NewSession("test.bin", make([]byte, 16), fw, nil, func(string) {})
+	sess.sleepFn = func(time.Duration) {}
+	lock := NewBaseBoostLock(sess)
+
+	writer := newLoggerLoopRAMWriter(func() {
+		_ = lock.IsEngaged()
+	})
+	defer writer.Close()
+	sess.SetWriter(writer)
+
+	// Engage, ReassertBasePWM, and Restore must all complete quickly with zero
+	// deadlock, "busy", or "RAM read timeout" errors while the logger goroutine
+	// continuously polls lock.IsEngaged().
+	if err := lock.Engage(); err != nil {
+		t.Fatalf("Engage deadlocked or failed: %v", err)
+	}
+	if !lock.IsEngaged() {
+		t.Fatal("expected lock.IsEngaged() == true")
+	}
+	if err := lock.ReassertBasePWM(); err != nil {
+		t.Fatalf("ReassertBasePWM failed: %v", err)
+	}
+	if err := lock.Restore(); err != nil {
+		t.Fatalf("Restore deadlocked or failed: %v", err)
+	}
+	if lock.IsEngaged() {
+		t.Fatal("expected lock.IsEngaged() == false after Restore")
 	}
 }
 
