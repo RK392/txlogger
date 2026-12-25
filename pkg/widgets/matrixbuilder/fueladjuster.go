@@ -242,22 +242,32 @@ var (
 		{0.870, 0.850, 0.830, 0.815, 0.800, 0.780, 0.760}, // 5060 RPM
 		{0.840, 0.820, 0.810, 0.800, 0.790, 0.770, 0.750}, // 6200 RPM
 	}
+	// 2D RPM x Load anchor grid for Target: Auto open-loop lambda on E85 (BFuelCal.StartMap).
+	// E85's higher octane and charge cooling allow leaner open-loop targets (~0.855 -> 0.795)
+	// than pump petrol while still tapering richer at high RPM/load for EGT protection.
+	autoTargetGridE85 = [][]float64{
+		{0.945, 0.935, 0.925, 0.910, 0.895, 0.865, 0.835}, // 700 RPM
+		{0.940, 0.925, 0.910, 0.895, 0.880, 0.855, 0.825}, // 2400 RPM
+		{0.930, 0.915, 0.900, 0.885, 0.870, 0.845, 0.815}, // 3920 RPM
+		{0.910, 0.895, 0.880, 0.865, 0.855, 0.830, 0.805}, // 5060 RPM
+		{0.890, 0.875, 0.865, 0.855, 0.845, 0.820, 0.795}, // 6200 RPM
+	}
 )
 
-// interpAutoOpenLoopLambda bilinearly interpolates target lambda across RPM
-// (clamped to [700, 6200]) and airmass (clamped to [660, 1400]).
-func interpAutoOpenLoopLambda(rpm, air float64) float64 {
+// interpAutoOpenLoopLambdaGrid bilinearly interpolates an anchor grid across
+// RPM (clamped to [700, 6200]) and airmass (clamped to [660, 1400]).
+func interpAutoOpenLoopLambdaGrid(grid [][]float64, rpm, air float64) float64 {
 	if rpm <= autoTargetRpmBP[0] {
-		return Lookup1D(autoTargetAirBP, autoTargetGrid[0], air)
+		return Lookup1D(autoTargetAirBP, grid[0], air)
 	}
 	last := len(autoTargetRpmBP) - 1
 	if rpm >= autoTargetRpmBP[last] {
-		return Lookup1D(autoTargetAirBP, autoTargetGrid[last], air)
+		return Lookup1D(autoTargetAirBP, grid[last], air)
 	}
 	for i := 0; i < last; i++ {
 		if rpm >= autoTargetRpmBP[i] && rpm <= autoTargetRpmBP[i+1] {
-			lo := Lookup1D(autoTargetAirBP, autoTargetGrid[i], air)
-			hi := Lookup1D(autoTargetAirBP, autoTargetGrid[i+1], air)
+			lo := Lookup1D(autoTargetAirBP, grid[i], air)
+			hi := Lookup1D(autoTargetAirBP, grid[i+1], air)
 			span := autoTargetRpmBP[i+1] - autoTargetRpmBP[i]
 			if span == 0 {
 				return lo
@@ -266,10 +276,31 @@ func interpAutoOpenLoopLambda(rpm, air float64) float64 {
 			return lo + frac*(hi-lo)
 		}
 	}
-	return Lookup1D(autoTargetAirBP, autoTargetGrid[last], air)
+	return Lookup1D(autoTargetAirBP, grid[last], air)
 }
 
-// AutoTargetLambdaForAxesWithMaxLoad computes a 2D RPM x Load fuel-invariant
+// interpAutoOpenLoopLambda bilinearly interpolates petrol target lambda across RPM
+// (clamped to [700, 6200]) and airmass (clamped to [660, 1400]).
+func interpAutoOpenLoopLambda(rpm, air float64) float64 {
+	return interpAutoOpenLoopLambdaGrid(autoTargetGrid, rpm, air)
+}
+
+// interpAutoOpenLoopLambdaBlended linearly blends petrol (w=0) and E85 (w=1)
+// open-loop target lambda grids using e85BlendWeight clamped to [0, 1].
+func interpAutoOpenLoopLambdaBlended(rpm, air, e85BlendWeight float64) float64 {
+	w := e85BlendWeight
+	if w <= 0 {
+		return interpAutoOpenLoopLambdaGrid(autoTargetGrid, rpm, air)
+	}
+	if w >= 1 {
+		return interpAutoOpenLoopLambdaGrid(autoTargetGridE85, rpm, air)
+	}
+	petrol := interpAutoOpenLoopLambdaGrid(autoTargetGrid, rpm, air)
+	e85 := interpAutoOpenLoopLambdaGrid(autoTargetGridE85, rpm, air)
+	return petrol + w*(e85-petrol)
+}
+
+// AutoTargetLambdaForAxesWithMaxLoad computes a 2D RPM x Load petrol
 // target lambda grid anchored to the binary's actual airmass (xAxis), RPM
 // (yAxis), and per-RPM closed-loop boundary (maxLoadPerRow, e.g. from
 // LambdaCal.MaxLoadNormTab interpolated onto yAxis).
@@ -278,6 +309,14 @@ func interpAutoOpenLoopLambda(rpm, air float64) float64 {
 // maxLoadPerRow[r] down to the row's 660 mg/c target; open-loop cells at
 // 660..1400 mg/c bilinearly interpolate the 2D RPM x Load anchor grid.
 func AutoTargetLambdaForAxesWithMaxLoad(xAxis, yAxis, maxLoadPerRow []float64) []float64 {
+	return AutoTargetLambdaForAxesWithEthanol(xAxis, yAxis, maxLoadPerRow, 0.0)
+}
+
+// AutoTargetLambdaForAxesWithEthanol computes a 2D RPM x Load target lambda
+// grid that blends between the petrol anchor curve (e85BlendWeight = 0) and
+// the leaner E85 anchor curve (e85BlendWeight = 1), respecting maxLoadPerRow
+// as the closed-loop (1.000 lambda) boundary.
+func AutoTargetLambdaForAxesWithEthanol(xAxis, yAxis, maxLoadPerRow []float64, e85BlendWeight float64) []float64 {
 	cols, rows := len(xAxis), len(yAxis)
 	out := make([]float64, cols*rows)
 	for r := 0; r < rows; r++ {
@@ -288,7 +327,7 @@ func AutoTargetLambdaForAxesWithMaxLoad(xAxis, yAxis, maxLoadPerRow []float64) [
 		} else {
 			maxLoad = Lookup1D(DefaultClosedLoopRpm, DefaultClosedLoopMaxLoad, rpm)
 		}
-		target660 := interpAutoOpenLoopLambda(rpm, 660.0)
+		target660 := interpAutoOpenLoopLambdaBlended(rpm, 660.0, e85BlendWeight)
 		for c := 0; c < cols; c++ {
 			idx := r*cols + c
 			air := xAxis[c]
@@ -307,7 +346,7 @@ func AutoTargetLambdaForAxesWithMaxLoad(xAxis, yAxis, maxLoadPerRow []float64) [
 				}
 				lam = 0.960 - frac*(0.960-target660)
 			} else {
-				lam = interpAutoOpenLoopLambda(rpm, air)
+				lam = interpAutoOpenLoopLambdaBlended(rpm, air, e85BlendWeight)
 			}
 			out[idx] = math.Round(lam*1000) / 1000
 		}
@@ -814,8 +853,9 @@ type FuelAdjusterWidget struct {
 	lamBlendEthSP  []float64
 	lamBlendTab    []float64
 	smoothing      float64
-	targetMode     string // "Target AFR", "Target Lambda", "Match Bin Target (1 / BFuelCal.Map)"
-	targetMapMode  string // "Auto", "BFuelCal.Map", "BFuelCal.StartMap"
+	targetMode         string // "Target AFR", "Target Lambda", "Match Bin Target (1 / BFuelCal.Map)"
+	targetMapMode      string // "Auto", "BFuelCal.Map", "BFuelCal.StartMap"
+	targetCustomEdited bool   // true when the user manually edited a Target Map cell (cleared on Reset Target)
 
 	xAxis          []float64 // active BFuelCal.AirXSP from loaded binary (or DefaultAirXSP)
 	yAxis          []float64 // active BFuelCal.RpmYSP from loaded binary (or DefaultRpmYSP)
@@ -956,6 +996,7 @@ func (fa *FuelAdjusterWidget) onLogsChanged() {
 			if fa.ethLabel != nil {
 				fa.ethLabel.SetText(fa.formatEthanolLabel())
 			}
+			fa.syncTargetForFuelState()
 			fa.updateTargetViewerDisplay()
 		}
 	} else {
@@ -1100,13 +1141,45 @@ func (fa *FuelAdjusterWidget) openLogDialog() {
 	}, "Log file", "t5l", "t7l", "t8l", "csv", "bpl")
 }
 
+func (fa *FuelAdjusterWidget) autoTargetBlendWeight() float64 {
+	switch fa.targetMapMode {
+	case "BFuelCal.Map":
+		return 0.0
+	case "BFuelCal.StartMap":
+		return 1.0
+	default:
+		return EthanolFuelBlendWeight(fa.ethanolPct, fa.ethActMinFuel, fa.ethActMaxFuel)
+	}
+}
+
 func (fa *FuelAdjusterWidget) resetAutoTarget(xData, yData []float64, regionSym string) {
 	maxLoadPerRow := fa.getClosedLoopMaxLoadPerRow(regionSym, yData)
-	fa.targetLambda = AutoTargetLambdaForAxesWithMaxLoad(xData, yData, maxLoadPerRow)
+	fa.targetLambda = AutoTargetLambdaForAxesWithEthanol(xData, yData, maxLoadPerRow, fa.autoTargetBlendWeight())
 	fa.targetAFR = make([]float64, len(fa.targetLambda))
 	for i, lam := range fa.targetLambda {
 		fa.targetAFR[i] = lam * 14.70
 	}
+	fa.targetCustomEdited = false
+}
+
+// syncTargetForFuelState refreshes fa.targetLambda to match the current ethanol
+// blend and target map selection unless the user has manually edited cells.
+func (fa *FuelAdjusterWidget) syncTargetForFuelState() {
+	if fa.targetCustomEdited {
+		return
+	}
+	fuelSym, regionSym := fa.targetMapNames()
+	xData, yData, baseZ := fa.getBaseFuelMap(fuelSym)
+	if fa.targetMode == "Match Bin Target (1 / BFuelCal.Map)" {
+		mask := fa.getClosedLoopMask(regionSym, xData, yData)
+		fa.targetLambda = BinTargetLambda(baseZ, mask)
+		fa.targetAFR = make([]float64, len(fa.targetLambda))
+		for i, lam := range fa.targetLambda {
+			fa.targetAFR[i] = lam * 14.70
+		}
+		return
+	}
+	fa.resetAutoTarget(xData, yData, regionSym)
 }
 
 func (fa *FuelAdjusterWidget) stoichAFR() float64 {
@@ -1142,16 +1215,11 @@ func (fa *FuelAdjusterWidget) targetMapNames() (fuelSymbol, regionSymbol string)
 func (fa *FuelAdjusterWidget) buildUI() {
 	// Mode selector: Target AFR vs. Target Lambda vs. Match Bin Target (1 / BFuelCal.Map)
 	fa.modeSelect = widget.NewSelect([]string{"Target AFR", "Target Lambda", "Match Bin Target (1 / BFuelCal.Map)"}, func(s string) {
+		prevMode := fa.targetMode
 		fa.targetMode = s
-		if s == "Match Bin Target (1 / BFuelCal.Map)" {
-			fuelSym, regionSym := fa.targetMapNames()
-			xData, yData, baseZ := fa.getBaseFuelMap(fuelSym)
-			mask := fa.getClosedLoopMask(regionSym, xData, yData)
-			fa.targetLambda = BinTargetLambda(baseZ, mask)
-			fa.targetAFR = make([]float64, len(fa.targetLambda))
-			for i, lam := range fa.targetLambda {
-				fa.targetAFR[i] = lam * 14.70
-			}
+		if s == "Match Bin Target (1 / BFuelCal.Map)" || prevMode == "Match Bin Target (1 / BFuelCal.Map)" {
+			fa.targetCustomEdited = false
+			fa.syncTargetForFuelState()
 		}
 		fa.updateTargetViewerDisplay()
 		fa.recalculate()
@@ -1173,6 +1241,8 @@ func (fa *FuelAdjusterWidget) buildUI() {
 		if fa.applyBtn != nil {
 			fa.applyBtn.SetText("Apply to " + fuelSymbol)
 		}
+		fa.syncTargetForFuelState()
+		fa.updateTargetViewerDisplay()
 		fa.recalculate()
 	})
 	fa.targetMapSelect.Selected = "Auto"
@@ -1196,6 +1266,7 @@ func (fa *FuelAdjusterWidget) buildUI() {
 			fa.applyBtn.SetText("Apply to " + fuelSymbol)
 		}
 
+		fa.syncTargetForFuelState()
 		fa.updateTargetViewerDisplay()
 		fa.recalculate()
 	}
@@ -1226,18 +1297,8 @@ func (fa *FuelAdjusterWidget) buildUI() {
 	fa.statusLabel = widget.NewLabel("")
 
 	resetAFRBtn := widget.NewButtonWithIcon("Reset Target", theme.ViewRefreshIcon(), func() {
-		fuelSym, regionSym := fa.targetMapNames()
-		xData, yData, baseZ := fa.getBaseFuelMap(fuelSym)
-		mask := fa.getClosedLoopMask(regionSym, xData, yData)
-		if fa.targetMode == "Match Bin Target (1 / BFuelCal.Map)" {
-			fa.targetLambda = BinTargetLambda(baseZ, mask)
-			fa.targetAFR = make([]float64, len(fa.targetLambda))
-			for i, lam := range fa.targetLambda {
-				fa.targetAFR[i] = lam * 14.70
-			}
-		} else {
-			fa.resetAutoTarget(xData, yData, regionSym)
-		}
+		fa.targetCustomEdited = false
+		fa.syncTargetForFuelState()
 		fa.updateTargetViewerDisplay()
 		fa.recalculate()
 		fa.statusLabel.SetText("Reset Target table to defaults")
@@ -1355,6 +1416,7 @@ func (fa *FuelAdjusterWidget) buildUI() {
 					fa.targetLambda[idx] = val / stoich
 					fa.targetAFR[idx] = fa.targetLambda[idx] * 14.70
 				}
+				fa.targetCustomEdited = true
 				fa.recalculate()
 			}
 		},
@@ -1906,6 +1968,7 @@ func (fa *FuelAdjusterWidget) recalculate() {
 	// Update all 3 viewers with the grey border and new data
 	if fa.targetViewer != nil {
 		fa.targetViewer.SetRegionBorder(mask)
+		fa.targetViewer.Refresh()
 	}
 	if fa.previewViewer != nil {
 		fa.previewViewer.SetRegionBorder(mask)

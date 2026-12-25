@@ -439,7 +439,7 @@ func (w *Widget) computeProposals(samples []PullSample, targetMgC float64) {
 				otherMap = osym.Float64s()
 			}
 			maxLoadPerRow := BlendedLiveMaxLoad(fw, yAxis, ethPct)
-			tgtLam := matrixbuilder.AutoTargetLambdaForAxesWithMaxLoad(xAxis, yAxis, maxLoadPerRow)
+			tgtLam := matrixbuilder.AutoTargetLambdaForAxesWithEthanol(xAxis, yAxis, maxLoadPerRow, sel.BlendWeight)
 			w.fuelProposal = ComputeLiveFuelProposalForTarget(
 				samples, targetMgC, xAxis, yAxis, curMap, otherMap, tgtLam,
 				targetSymName, sel.BlendWeight, w.gate, w.cfg.Settings, w.session.MaxFuelStepPct,

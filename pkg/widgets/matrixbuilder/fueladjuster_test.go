@@ -751,3 +751,130 @@ func TestAdjustFuelInterpolatesOpenLoopTargetLambda(t *testing.T) {
 	}
 }
 
+func TestAutoTargetLambdaForAxesWithEthanol_PetrolVsE85AndBlend(t *testing.T) {
+	xAxis := []float64{600, 660, 720, 780, 840, 900, 1050, 1400}
+	yAxis := []float64{700, 2400, 3920, 5060, 6200}
+	maxLoadNorm := []float64{630, 630, 630, 450, 330}
+	maxLoadE85 := []float64{1150, 1150, 870, 570, 390}
+
+	petrol := AutoTargetLambdaForAxesWithEthanol(xAxis, yAxis, maxLoadNorm, 0.0)
+	legacy := AutoTargetLambdaForAxesWithMaxLoad(xAxis, yAxis, maxLoadNorm)
+	for i := range petrol {
+		if petrol[i] != legacy[i] {
+			t.Fatalf("petrol[%d] = %.3f, legacy = %.3f", i, petrol[i], legacy[i])
+		}
+	}
+
+	e85 := AutoTargetLambdaForAxesWithEthanol(xAxis, yAxis, maxLoadE85, 1.0)
+	cols := len(xAxis)
+	// At 2400 RPM (r=1), MaxLoadE85 = 1150 -> 600..1050 are closed-loop (1.000), 1400 is E85 open-loop (0.825)
+	for c := 0; c <= 6; c++ {
+		if e85[1*cols+c] != 1.000 {
+			t.Errorf("E85 2400 RPM x %.0f mg/c = %.3f, want 1.000 (CL)", xAxis[c], e85[1*cols+c])
+		}
+	}
+	if math.Abs(e85[1*cols+7]-0.825) > 1e-6 {
+		t.Errorf("E85 2400 RPM x 1400 = %.3f, want 0.825", e85[1*cols+7])
+	}
+	// At 3920 RPM (r=2), MaxLoadE85 = 870 -> 900=0.870, 1050=0.845, 1400=0.815
+	if math.Abs(e85[2*cols+5]-0.870) > 1e-6 || math.Abs(e85[2*cols+6]-0.845) > 1e-6 || math.Abs(e85[2*cols+7]-0.815) > 1e-6 {
+		t.Errorf("E85 3920 RPM (900/1050/1400) = (%.3f, %.3f, %.3f), want (0.870, 0.845, 0.815)",
+			e85[2*cols+5], e85[2*cols+6], e85[2*cols+7])
+	}
+	// At 6200 RPM (r=4), 1050=0.820, 1400=0.795 (leaner than petrol 0.770/0.750)
+	if math.Abs(e85[4*cols+6]-0.820) > 1e-6 || math.Abs(e85[4*cols+7]-0.795) > 1e-6 {
+		t.Errorf("E85 6200 RPM (1050/1400) = (%.3f, %.3f), want (0.820, 0.795)",
+			e85[4*cols+6], e85[4*cols+7])
+	}
+
+	// Mid-blend w=0.50 at 6200 RPM x 1400 -> midpoint of 0.750 and 0.795 = 0.773
+	mid := AutoTargetLambdaForAxesWithEthanol(xAxis, yAxis, maxLoadNorm, 0.5)
+	wantMid := math.Round(((0.750+0.795)/2.0)*1000) / 1000
+	if math.Abs(mid[4*cols+7]-wantMid) > 1e-6 {
+		t.Errorf("mid-blend 6200 RPM x 1400 = %.3f, want %.3f", mid[4*cols+7], wantMid)
+	}
+}
+
+func TestFuelAdjusterEthanolSlider_UpdatesTargetLambdaImmediately(t *testing.T) {
+	test.NewTempApp(t)
+
+	fa := NewFuelAdjusterWidget(nil, nil)
+	cols := len(fa.xAxis)
+	// Locate 2400 RPM (r=5), 6200 RPM (r=15), 900 mg/c (c=15), 1400 mg/c (c=17) in Default axes
+	idxOf := func(s []float64, want float64) int {
+		for i, v := range s {
+			if math.Abs(v-want) < 0.5 {
+				return i
+			}
+		}
+		t.Fatalf("value %g not found in axis %v", want, s)
+		return -1
+	}
+	r2400 := idxOf(fa.yAxis, 2400)
+	r6200 := idxOf(fa.yAxis, 6200)
+	c720 := idxOf(fa.xAxis, 720)
+	c900 := idxOf(fa.xAxis, 900)
+	c1050 := idxOf(fa.xAxis, 1050)
+	cTop := len(fa.xAxis) - 1 // 1300 mg/c in DefaultAirXSP
+
+	// At 0% ethanol (petrol, DefaultClosedLoopMaxLoad=650 @ 2400):
+	// 2400x720 is OL 0.890, 2400x900 is OL 0.830, 6200x1050 is 0.770, 6200x1300 is 0.756
+	if math.Abs(fa.targetLambda[r2400*cols+c720]-0.890) > 1e-6 {
+		t.Fatalf("E0 2400x720 targetLambda = %.3f, want 0.890", fa.targetLambda[r2400*cols+c720])
+	}
+	if math.Abs(fa.targetLambda[r2400*cols+c900]-0.830) > 1e-6 {
+		t.Fatalf("E0 2400x900 targetLambda = %.3f, want 0.830", fa.targetLambda[r2400*cols+c900])
+	}
+	if math.Abs(fa.targetLambda[r6200*cols+c1050]-0.770) > 1e-6 {
+		t.Fatalf("E0 6200x1050 targetLambda = %.3f, want 0.770", fa.targetLambda[r6200*cols+c1050])
+	}
+	if math.Abs(fa.targetLambda[r6200*cols+cTop]-0.756) > 1e-6 {
+		t.Fatalf("E0 6200x1300 targetLambda = %.3f, want 0.756", fa.targetLambda[r6200*cols+cTop])
+	}
+
+	// Drag ethanol slider to 85% WITHOUT pressing Reset Target:
+	// DefaultClosedLoopMaxLoadE85=750 @ 2400 -> 2400x720 flips to CL (1.000),
+	// while 2400x900, 6200x1050, and 6200x1300 shift immediately to the E85 curve.
+	fa.ethSlider.SetValue(85.0)
+	if fa.targetLambda[r2400*cols+c720] != 1.000 {
+		t.Errorf("after dragging slider to E85, 2400x720 targetLambda = %.3f, want 1.000 (CL)", fa.targetLambda[r2400*cols+c720])
+	}
+	if math.Abs(fa.targetLambda[r2400*cols+c900]-0.880) > 1e-6 {
+		t.Errorf("after dragging slider to E85, 2400x900 targetLambda = %.3f, want 0.880 (E85 OL)", fa.targetLambda[r2400*cols+c900])
+	}
+	if math.Abs(fa.targetLambda[r6200*cols+c1050]-0.820) > 1e-6 {
+		t.Errorf("after dragging slider to E85, 6200x1050 targetLambda = %.3f, want 0.820", fa.targetLambda[r6200*cols+c1050])
+	}
+	if math.Abs(fa.targetLambda[r6200*cols+cTop]-0.802) > 1e-6 {
+		t.Errorf("after dragging slider to E85, 6200x1300 targetLambda = %.3f, want 0.802", fa.targetLambda[r6200*cols+cTop])
+	}
+
+	// Drag back to 6.7% (below E8 X_EthActMinFuel=80): must return to 100% petrol curve
+	fa.ethSlider.SetValue(6.7)
+	if math.Abs(fa.targetLambda[r2400*cols+c720]-0.890) > 1e-6 {
+		t.Errorf("after dragging slider to E6.7, 2400x720 targetLambda = %.3f, want 0.890", fa.targetLambda[r2400*cols+c720])
+	}
+	if math.Abs(fa.targetLambda[r2400*cols+c900]-0.830) > 1e-6 {
+		t.Errorf("after dragging slider to E6.7, 2400x900 targetLambda = %.3f, want 0.830", fa.targetLambda[r2400*cols+c900])
+	}
+	if math.Abs(fa.targetLambda[r6200*cols+c1050]-0.770) > 1e-6 {
+		t.Errorf("after dragging slider to E6.7, 6200x1050 targetLambda = %.3f, want 0.770", fa.targetLambda[r6200*cols+c1050])
+	}
+
+	// Switching Target Map dropdown explicitly to BFuelCal.StartMap (E85) selects E85 curve
+	fa.targetMapSelect.SetSelected("BFuelCal.StartMap (E85)")
+	if math.Abs(fa.targetLambda[r6200*cols+c1050]-0.820) > 1e-6 {
+		t.Errorf("selecting BFuelCal.StartMap (E85) gave 6200x1050 = %.3f, want 0.820", fa.targetLambda[r6200*cols+c1050])
+	}
+	fa.targetMapSelect.SetSelected("Auto")
+
+	// Manual cell edit is preserved across slider drags until reset
+	fa.targetLambda[r6200*cols+c1050] = 0.777
+	fa.targetCustomEdited = true
+	fa.ethSlider.SetValue(85.0)
+	if math.Abs(fa.targetLambda[r6200*cols+c1050]-0.777) > 1e-6 {
+		t.Errorf("custom edited cell overwritten on slider drag: got %.3f, want 0.777", fa.targetLambda[r6200*cols+c1050])
+	}
+}
+
+
