@@ -258,10 +258,15 @@ func (mv *MapViewer) shouldFullSync(updates []*updateBlock) bool {
 }
 
 func (mv *MapViewer) fullSync() {
-	mv.cfg.SaveECUFunc(mv.cfg.ZData)
+	if mv.cfg.SaveECUFunc != nil {
+		mv.cfg.SaveECUFunc(mv.cfg.ZData)
+	}
 }
 
 func (mv *MapViewer) partialSync(updates []*updateBlock) {
+	if mv.cfg.OnUpdateCell == nil {
+		return
+	}
 	for _, update := range updates {
 		mv.cfg.OnUpdateCell(update.idx, update.data)
 	}

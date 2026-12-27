@@ -700,7 +700,8 @@ func PreprocessAndBinFuelDataWithTarget(
 
 			// 1b. EU0DF25O Lambda.Status gates (0x00040196..0x0004027A):
 			// 4 = KnkFuel enrichment, 8 = Trans.ST_Active transient, 42 = Myrtilos.ExtraFuelFactor.
-			// Closed-loop cells require Lambda.Status == 0 (active closed-loop regulation).
+			// Closed-loop Lambda.LambdaInt requires Lambda.Status == 0 (active closed-loop regulation);
+			// wideband tuning in the CL area is allowed even when closed-loop is disabled (e.g. ST_Enable=0).
 			if hasLamStatus {
 				switch lamStat {
 				case 4:
@@ -713,7 +714,7 @@ func PreprocessAndBinFuelDataWithTarget(
 					out.Rejections.BasePWRejected++
 					continue
 				default:
-					if (isCL || isCLSeries) && lamStat != 0 {
+					if isCLSeries && lamStat != 0 {
 						out.Rejections.RangeRejected++
 						continue
 					}
@@ -811,7 +812,13 @@ func PreprocessAndBinFuelDataWithTarget(
 
 			cellVals[idx] = append(cellVals[idx], zv)
 			if useInterpTarget && zv > 0 {
-				if tgtLam := Lookup2D(xAxis, yAxis, targetLambda, xv, yv); tgtLam > 0 {
+				var tgtLam float64
+				if isCL {
+					tgtLam = targetLambda[idx]
+				} else {
+					tgtLam = Lookup2D(xAxis, yAxis, targetLambda, xv, yv)
+				}
+				if tgtLam > 0 {
 					cellRatios[idx] = append(cellRatios[idx], zv/tgtLam)
 				}
 			}

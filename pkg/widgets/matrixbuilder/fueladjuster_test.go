@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"fyne.io/fyne/v2"
 	"fyne.io/fyne/v2/test"
 )
 
@@ -876,5 +877,176 @@ func TestFuelAdjusterEthanolSlider_UpdatesTargetLambdaImmediately(t *testing.T) 
 		t.Errorf("custom edited cell overwritten on slider drag: got %.3f, want 0.777", fa.targetLambda[r6200*cols+c1050])
 	}
 }
+
+func TestTargetMapEdit_SingleMultiAndFullSyncNoPanic(t *testing.T) {
+	test.NewTempApp(t)
+
+	fa := NewFuelAdjusterWidget(nil, nil)
+	stoich := fa.stoichAFR() // 14.65 at E0
+
+	// 1. Single non-zero cell edit via applyTargetCellUpdates (exact MapViewer partialSync payload: len==1 at idx=100)
+	fa.applyTargetCellUpdates(100, []float64{12.50})
+	if !fa.targetCustomEdited {
+		t.Fatal("expected targetCustomEdited=true after single cell edit")
+	}
+	wantLam := 12.50 / stoich
+	if math.Abs(fa.targetLambda[100]-wantLam) > 1e-6 {
+		t.Errorf("cell 100 targetLambda = %.5f, want %.5f", fa.targetLambda[100], wantLam)
+	}
+
+	// 2. Contiguous multi-cell block edit in Target Lambda mode
+	fa.modeSelect.SetSelected("Target Lambda")
+	fa.applyTargetCellUpdates(150, []float64{0.81, 0.80, 0.79})
+	for off, want := range []float64{0.81, 0.80, 0.79} {
+		if math.Abs(fa.targetLambda[150+off]-want) > 1e-6 {
+			t.Errorf("cell %d targetLambda = %.4f, want %.4f", 150+off, fa.targetLambda[150+off], want)
+		}
+	}
+
+	// 3. End-to-end MapViewer keyboard edit (arrow right/up to a non-zero cell, type "0.84", press Enter)
+	fa.targetViewer.TypedKey(&fyne.KeyEvent{Name: fyne.KeyRight})
+	fa.targetViewer.TypedKey(&fyne.KeyEvent{Name: fyne.KeyUp})
+	for _, k := range []fyne.KeyName{"0", ".", "8", "4"} {
+		fa.targetViewer.TypedKey(&fyne.KeyEvent{Name: k})
+	}
+	fa.targetViewer.TypedKey(&fyne.KeyEvent{Name: fyne.KeyReturn})
+	// Row 1, Col 1 -> idx = 1*18 + 1 = 19
+	if math.Abs(fa.targetLambda[19]-0.84) > 1e-6 {
+		t.Errorf("MapViewer keyboard edit cell 19 targetLambda = %.4f, want 0.84", fa.targetLambda[19])
+	}
+
+	// 4. Full-sync edit (>60% / >127 cells path via SaveECUFunc) must not nil-panic
+	full := make([]float64, len(fa.targetLambda))
+	for i := range full {
+		full[i] = 0.88
+	}
+	fa.applyTargetCellUpdates(0, full)
+	if math.Abs(fa.targetLambda[len(fa.targetLambda)-1]-0.88) > 1e-6 {
+		t.Errorf("full-sync last cell targetLambda = %.4f, want 0.88", fa.targetLambda[len(fa.targetLambda)-1])
+	}
+}
+
+func TestCalculateFuelAdjustment_WidebandAllUpdatesCLAndOL(t *testing.T) {
+	cfg := FuelAdjustmentConfig{
+		ZSeries:      "Lambda.External",
+		WidebandAll:  true,
+		OLIsRatio:    false,
+		LearnedZ:     []float64{1.05, 0.88, 1.05},
+		Counts:       []int{20, 10, 5}, // cell 2 is CL with < MinSamplesCL (15) -> skipped
+		MinSamplesCL: 15,
+		MinSamplesOL: 5,
+		CurrentFuel:  []float64{1.00, 1.00, 1.00},
+		TargetLambda: []float64{1.00, 0.80, 1.00},
+		ClosedLoop:   []bool{true, false, true},
+		Smoothing:    1.0,
+	}
+
+	res := CalculateFuelAdjustment(cfg)
+	if res.UpdatedCells != 2 || res.UpdatedCL != 1 || res.UpdatedOL != 1 {
+		t.Fatalf("WidebandAll updated = %d (CL=%d, OL=%d), want 2 (CL=1, OL=1)", res.UpdatedCells, res.UpdatedCL, res.UpdatedOL)
+	}
+	if res.NewFuel[0] != 1.05 {
+		t.Errorf("CL cell 0 NewFuel = %.2f, want 1.05", res.NewFuel[0])
+	}
+	if res.NewFuel[1] != 1.10 {
+		t.Errorf("OL cell 1 NewFuel = %.2f, want 1.10", res.NewFuel[1])
+	}
+	if res.NewFuel[2] != 1.00 {
+		t.Errorf("under-sampled CL cell 2 NewFuel = %.2f, want 1.00", res.NewFuel[2])
+	}
+}
+
+func TestFuelAdjusterWidebandAllMode_EndToEnd(t *testing.T) {
+	test.NewTempApp(t)
+
+	fa := NewFuelAdjusterWidget(nil, nil)
+	fa.settings.EnableWidebandLagShift = false
+	fa.settings.MinValidSamplesCL = 5
+	fa.settings.MinValidSamplesOL = 5
+	fa.smoothing = 1.0
+
+	// Build a single log with:
+	//  - 6 steady rows in CL area (2400 RPM, 300 mg/c): Lambda.External=1.05, Lambda.Status=5 (CL disabled), LambdaInt=0
+	//  - 6 steady rows at CL boundary (2400 RPM, 610 mg/c -> nearest col 600 mg/c): Lambda.External=1.00, Lambda.Status=5
+	//    (must use CL target 1.000 rather than bleeding adjacent 660 mg/c OL target!)
+	//  - 6 steady rows in OL area (3920 RPM, 900 mg/c): Lambda.External=0.902 (+10% lean vs 0.820 target), Lambda.Status=1
+	n := 18
+	times := make([]float64, n)
+	rpm := make([]float64, n)
+	maf := make([]float64, n)
+	tEng := make([]float64, n)
+	tAir := make([]float64, n)
+	lamExt := make([]float64, n)
+	lamInt := make([]float64, n)
+	lamStat := make([]float64, n)
+	for i := 0; i < n; i++ {
+		times[i] = float64(i) * 0.5
+		tEng[i] = 86
+		tAir[i] = 26
+		switch {
+		case i < 6:
+			rpm[i], maf[i], lamExt[i], lamStat[i] = 2400, 300, 1.05, 5
+		case i < 12:
+			rpm[i], maf[i], lamExt[i], lamStat[i] = 2400, 610, 1.00, 5
+		default:
+			rpm[i], maf[i], lamExt[i], lamStat[i] = 3920, 900, 0.902, 1
+		}
+	}
+
+	fa.AddLogFiles(LogFileData{
+		Name:  "wideband_all.csv",
+		Times: times,
+		N:     n,
+		Series: map[string][]float64{
+			"ActualIn.n_Engine":   rpm,
+			"MAF.m_AirInlet":      maf,
+			"ActualIn.T_Engine":   tEng,
+			"ActualIn.T_AirInlet": tAir,
+			"Lambda.External":     lamExt,
+			"Lambda.LambdaInt":    lamInt,
+			"Lambda.Status":       lamStat,
+		},
+	})
+
+	// Switch to Wideband (CL + OL) mode
+	fa.sourceSelect.SetSelected(sourceModeWidebandAll)
+
+	if fa.result.UpdatedCL != 2 || fa.result.UpdatedOL != 1 {
+		t.Fatalf("Wideband (CL + OL) updated CL=%d OL=%d, want CL=2 OL=1", fa.result.UpdatedCL, fa.result.UpdatedOL)
+	}
+	cols := len(fa.xAxis)
+	idxOf := func(s []float64, want float64) int {
+		for i, v := range s {
+			if math.Abs(v-want) < 0.5 {
+				return i
+			}
+		}
+		t.Fatalf("value %g not found", want)
+		return -1
+	}
+	r2400 := idxOf(fa.yAxis, 2400)
+	r3920 := idxOf(fa.yAxis, 3920)
+	c300 := idxOf(fa.xAxis, 300)
+	c600 := idxOf(fa.xAxis, 600)
+	c900 := idxOf(fa.xAxis, 900)
+
+	if fa.newFuel[r2400*cols+c300] != 1.05 {
+		t.Errorf("CL cell 2400x300 NewFuel = %.2f, want 1.05", fa.newFuel[r2400*cols+c300])
+	}
+	// CL boundary cell (610 mg/c -> col 600) at Lambda=1.00 must stay 1.00 (no OL bleed from 660 mg/c)
+	if fa.newFuel[r2400*cols+c600] != 1.00 {
+		t.Errorf("CL boundary cell 2400x600 NewFuel = %.2f, want 1.00", fa.newFuel[r2400*cols+c600])
+	}
+	if fa.newFuel[r3920*cols+c900] != 1.10 {
+		t.Errorf("OL cell 3920x900 NewFuel = %.2f, want 1.10", fa.newFuel[r3920*cols+c900])
+	}
+
+	// Switching back to Both (CL + OL) ignores Lambda.Status=5 in CL (requires Lambda.Status==0 for LambdaInt)
+	fa.sourceSelect.SetSelected(sourceModeBoth)
+	if fa.result.UpdatedCL != 0 || fa.result.UpdatedOL != 1 {
+		t.Errorf("Both (CL + OL) with Lambda.Status=5 updated CL=%d OL=%d, want CL=0 OL=1", fa.result.UpdatedCL, fa.result.UpdatedOL)
+	}
+}
+
 
 
