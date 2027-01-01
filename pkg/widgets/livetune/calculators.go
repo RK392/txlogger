@@ -641,13 +641,20 @@ type BoostProposal struct {
 	LastGatePill   GateDecision
 }
 
+// minBoostLoadShare is the smallest interpolation weight a load column needs for a
+// sample to correct it, so a sample next to one column leaves the far one alone.
+const minBoostLoadShare = 0.25
+
 // ComputeLiveBoostProposal computes clamped RAM_BoostCal.RegMap updates for
 // valid on-target and steady-state underboost pull samples (Out.X_AccPedal > 90%,
 // passing Gear & Knock gates). Spool-up is separated from steady-state underboost
 // using |dP/dt| <= MaxDPdtOL (200 ms window) and >= 0.8 s after WOT onset.
-// If foldIFrac > 0 (e.g. 0.50..0.70), it blends that fraction of steady
-// BoostProt.IFac into the current RegMap cell; otherwise it uses the direct
-// feedforward target Out.PWM_BoostCntrl - OffsetHighAlt - OffsetTemp - pwm_E85adj.
+// If useIFacFold is set, the correction is that fraction (e.g. 0.50..0.70) of
+// steady BoostProt.IFac; otherwise it is the needed feedforward duty
+// (Out.PWM_BoostCntrl - OffsetHighAlt - OffsetTemp - pwm_E85adj - ...) minus the
+// RegMap value the ECU interpolated for that exact load and rpm. The correction is
+// added to the load columns on either side of Boost.SetValue (interpolation weight
+// >= minBoostLoadShare) in the nearest rpm row.
 func ComputeLiveBoostProposal(
 	samples []PullSample,
 	targetMgC float64,
@@ -673,7 +680,7 @@ func ComputeLiveBoostProposal(
 	ka := AnalyzePullKnock(samples, targetMgC, settings.KnockRetardThreshold, defaultSevereKnockThreshold)
 
 	cols := len(setLoadXSP)
-	cellTargets := make([][]float64, nCells)
+	cellCorrections := make([][]float64, nCells)
 	var spoolErrs []float64
 	prevGear := 0
 
@@ -754,11 +761,7 @@ func ComputeLiveBoostProposal(
 			continue
 		}
 
-		c := nearestIdx(setLoadXSP, s.BoostSetValue)
-		r := nearestIdx(rpmYSP, s.RPM)
-		idx := r*cols + c
-
-		var targetPWM float64
+		var correction float64
 		if useIFacFold {
 			frac := foldIFrac
 			if frac <= 0 {
@@ -766,15 +769,22 @@ func ComputeLiveBoostProposal(
 			}
 			// BoostProt.IFac is logged in raw 0.1% PWM tenths (CF=1 in EU0D),
 			// whereas BoostCal.RegMap is in % PWM (CF=0.1).
-			targetPWM = curRegMap[idx] + frac*(s.IFac/10.0)
+			correction = frac * (s.IFac / 10.0)
 		} else {
 			// In EU0DF25O (0x0001B774..0x0001B796), final PWM = RegConValue +
 			// pwm_E85adj + OffsetHighAlt + OffsetTemp + BoostAdap.Adaption + P + I + D + NoiseReduction,
 			// all summed in 0.1% PWM tenths; Out.PWM_BoostCntrl has CF=0.1 (%).
 			offsetsPct := (s.OffsetHighAlt + s.OffsetTemp + s.PWME85Adj + s.BoostAdap + s.NoiseReduction) / 10.0
-			targetPWM = s.OutPWMBst - offsetsPct
+			correction = s.OutPWMBst - offsetsPct - matrixbuilder.Lookup2D(setLoadXSP, rpmYSP, curRegMap, s.BoostSetValue, s.RPM)
 		}
-		cellTargets[idx] = append(cellTargets[idx], targetPWM)
+		r := nearestIdx(rpmYSP, s.RPM)
+		c0, c1, loadFrac := matrixbuilder.Bracket1D(setLoadXSP, s.BoostSetValue)
+		if 1-loadFrac >= minBoostLoadShare {
+			cellCorrections[r*cols+c0] = append(cellCorrections[r*cols+c0], correction)
+		}
+		if loadFrac >= minBoostLoadShare {
+			cellCorrections[r*cols+c1] = append(cellCorrections[r*cols+c1], correction)
+		}
 		res.ValidSamples++
 	}
 
@@ -784,13 +794,13 @@ func ComputeLiveBoostProposal(
 	}
 
 	rawProposed := slices.Clone(curRegMap)
-	for i, vals := range cellTargets {
+	for i, vals := range cellCorrections {
 		res.CellHits[i] = len(vals)
 		if len(vals) == 0 {
 			continue
 		}
 		slices.Sort(vals)
-		rawProposed[i] = vals[len(vals)/2]
+		rawProposed[i] = curRegMap[i] + vals[len(vals)/2]
 	}
 
 	res.ProposedRegMap = ClampBoostRegMapValues(curRegMap, rawProposed, maxStepPWM)

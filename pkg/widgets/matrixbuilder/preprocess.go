@@ -425,6 +425,12 @@ func Lookup2D(xs, ys, z []float64, x, y float64) float64 {
 	return top + fy*(bot-top)
 }
 
+// Bracket1D returns the breakpoints on either side of v and how far v is from the
+// first to the second (0..1), clamped to the axis ends like Lookup2D.
+func Bracket1D(axis []float64, v float64) (i0, i1 int, frac float64) {
+	return bracket1D(axis, v)
+}
+
 func bracket1D(axis []float64, v float64) (i0, i1 int, frac float64) {
 	n := len(axis)
 	if n <= 1 || v <= axis[0] {

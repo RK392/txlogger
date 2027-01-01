@@ -159,13 +159,22 @@ type regMapParams struct {
 	onTarget, rpmStab, loadStab float64
 }
 
+// minLoadShare is the smallest interpolation weight a load column needs for a
+// sample to correct it, so a sample next to one column leaves the far one alone.
+const minLoadShare = 0.25
+
 // learnRegMap folds the loop's corrections back into the feedforward map. For
-// each accepted sample it adds RegConValue+PFac+IFac+DFac+Adaption (converted to
-// %) to the cell its (load, rpm) lands on, then averages per cell. Empty cells
-// return the current value so they contribute a zero delta. Pure: no UI/state.
+// each accepted sample the needed duty is RegConValue+PFac+IFac+DFac+Adaption
+// (converted to %). The ECU interpolates RegMap, so that duty belongs to the
+// exact (load, rpm) of the sample and not to a cell: what is learned is how far
+// it is from the interpolated current map. That correction goes to the load
+// columns on either side, weighted by closeness, in the nearest rpm row, and the
+// weighted average is added to the cell. Empty cells return the current value so
+// they contribute a zero delta. Pure: no UI/state.
 func learnRegMap(in regMapInputs, p regMapParams) (learned []float64, counts []int, used, filtered int) {
 	size := p.cols * p.rows
 	sum := make([]float64, size)
+	weight := make([]float64, size)
 	counts = make([]int, size)
 
 	prevRPM, prevLoad := math.NaN(), math.NaN()
@@ -182,20 +191,28 @@ func learnRegMap(in regMapInputs, p regMapParams) (learned []float64, counts []i
 			continue
 		}
 		target := (in.regCon[i] + in.pFac[i] + in.iFac[i] + in.dFac[i] + in.adap[i]) / dutyRawPerPct
-		c := nearestIndex(p.axisX, s)
+		correction := target - bilerp(p.axisX, p.axisY, p.current, s, r)
 		row := nearestIndex(p.axisY, r)
-		idx := row*p.cols + c
-		sum[idx] += target
-		counts[idx]++
+		addTo := func(col int, share float64) {
+			if share < minLoadShare {
+				return
+			}
+			idx := row*p.cols + col
+			sum[idx] += share * correction
+			weight[idx] += share
+			counts[idx]++
+		}
+		c0, c1, frac := bracket(p.axisX, s)
+		addTo(c0, 1-frac)
+		addTo(c1, frac)
 		used++
 	}
 
 	learned = make([]float64, size)
 	for i := range sum {
+		learned[i] = p.current[i]
 		if counts[i] > 0 {
-			learned[i] = sum[i] / float64(counts[i])
-		} else {
-			learned[i] = p.current[i]
+			learned[i] += sum[i] / weight[i]
 		}
 	}
 	return learned, counts, used, filtered
