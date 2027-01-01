@@ -13,6 +13,9 @@ concurrency:
   group: fork-release
   cancel-in-progress: true
 
+env:
+  GO_VERSION: '1.27.3'
+
 jobs:
   version:
     runs-on: ubuntu-latest
@@ -102,12 +105,25 @@ jobs:
     needs: [version]
     steps:
     - uses: actions/checkout@v6.0.2
-    - name: Set up Go
+    - &setup-go
+      name: Set up Go
       uses: actions/setup-go@v6.4.0
       with:
-        go-version: '1.27.3'
+        go-version: ${{ env.GO_VERSION }}
         cache: false
-    - name: Get dependencies
+    - &go-cache-linux
+      name: Cache Go files
+      # Downloaded modules and compiled packages. Each job has its own cache as
+      # release builds and tests compile with different flags.
+      uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: go-${{ github.job }}-${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}
+        restore-keys: go-${{ github.job }}-${{ env.GO_VERSION }}-
+    - &linux-packages
+      name: Get dependencies
       run: sudo apt-get update && sudo apt-get install 7zip gcc libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev libx11-dev xorg-dev libusb-1.0-0-dev libgtk-3-dev libasound2-dev libftdi1 libftdi1-dev
     - name: Get Go dependencies
       run: go get .
@@ -138,11 +154,19 @@ jobs:
       with:
         nsis-version: '3.11'
 
-    - name: Set up Go
-      uses: actions/setup-go@v6.4.0
+    - *setup-go
+
+    - &go-cache-windows
+      name: Cache Go files
+      # Downloaded modules and compiled packages. Each job has its own cache as
+      # release builds and tests compile with different flags.
+      uses: actions/cache@v6
       with:
-        go-version: '1.27.3'
-        cache: false
+        path: |
+          ~\AppData\Local\go-build
+          ~\go\pkg\mod
+        key: go-${{ github.job }}-${{ env.GO_VERSION }}-${{ hashFiles('go.sum') }}
+        restore-keys: go-${{ github.job }}-${{ env.GO_VERSION }}-
 
     - name: Install dependencies
       run: |
@@ -154,13 +178,25 @@ jobs:
         Invoke-WebRequest -Uri "https://pim.kvaser.com/var/assets/Product_Resources/7330130980150/5.51.461/canlib_5_51_461.exe" -OutFile canlib.exe
         Start-Process -FilePath .\canlib.exe -ArgumentList "/S" -Wait
 
-    - name: Install llvm-mingw
+    - &llvm-mingw
+      name: Install llvm-mingw
       run: |
         Invoke-WebRequest -Uri "https://github.com/mstorsjo/llvm-mingw/releases/download/20251216/llvm-mingw-20251216-ucrt-x86_64.zip" -OutFile llvm-mingw.zip
         Expand-Archive -Path llvm-mingw.zip -DestinationPath .\ -Force
         Rename-Item -Path .\llvm-mingw-20251216-ucrt-x86_64 -NewName llvm-mingw
 
-    - name: Install libusb via vcpkg
+    # Change the key to pick up a newer libusb or compiler.
+    - &libusb-cache
+      name: Cache libusb
+      id: libusb
+      uses: actions/cache@v6
+      with:
+        path: vcpkg/packages/libusb_x64-windows
+        key: libusb-x64-windows-1
+
+    - &libusb
+      name: Install libusb via vcpkg
+      if: steps.libusb.outputs.cache-hit != 'true'
       run: |
         git clone https://github.com/microsoft/vcpkg.git --depth=1
         .\vcpkg\bootstrap-vcpkg.bat -disableMetrics
@@ -185,9 +221,41 @@ jobs:
           txlogger.zip
           txlogger_setup.zip
 
+  test-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6.0.2
+    - *setup-go
+    - *go-cache-linux
+    - *linux-packages
+    - name: Test
+      run: go test ./...
+
+  test-windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v6.0.2
+    - *setup-go
+    - *go-cache-windows
+    - *llvm-mingw
+    - *libusb-cache
+    - *libusb
+    - name: Test
+      run: |
+        $libusb = "$env:GITHUB_WORKSPACE\vcpkg\packages\libusb_x64-windows"
+        $env:PATH += ";$env:GITHUB_WORKSPACE\llvm-mingw\bin;$libusb\bin"
+        $env:CGO_ENABLED = "1"
+        $env:CC = "x86_64-w64-mingw32-clang.exe"
+        $env:CXX = "x86_64-w64-mingw32-clang++.exe"
+        $env:PKG_CONFIG_PATH = "$libusb\lib\pkgconfig"
+        $env:CGO_CFLAGS = "-I$libusb\include\libusb-1.0"
+        go test ./...
+
   publish:
     runs-on: ubuntu-latest
-    needs: [version, linux, windows]
+    needs: [version, linux, windows, test-linux, test-windows]
     steps:
     - name: Download artifacts
       uses: actions/download-artifact@v7
