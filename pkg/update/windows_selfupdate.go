@@ -91,7 +91,8 @@ func isDirWritable(dir string) bool {
 }
 
 // selfUpdateWindows downloads the appropriate Windows release asset from rel
-// and either launches the NSIS installer or atomically updates a portable
+// and either hands over to the NSIS installer, which runs silently once
+// txlogger has exited and then relaunches it, or atomically updates a portable
 // folder in place.
 func selfUpdateWindows(rel *Release) (windowsInstallMode, string, error) {
 	exePath, err := windowsExecutablePath()
@@ -103,44 +104,14 @@ func selfUpdateWindows(rel *Release) (windowsInstallMode, string, error) {
 	setupURL := findReleaseAsset(rel, windowsSetupAsset)
 
 	if mode == windowsInstallNSIS && setupURL != "" {
-		zipBytes, err := httpGetBody(setupURL)
-		if err != nil {
-			return windowsInstallNSIS, "", err
-		}
-		tmpDir, err := os.MkdirTemp("", "txlogger-setup-*")
-		if err != nil {
-			return windowsInstallNSIS, "", err
-		}
-		setupExe, err := extractSetupInstaller(zipBytes, tmpDir)
-		if err != nil {
-			_ = os.RemoveAll(tmpDir)
-			return windowsInstallNSIS, "", err
-		}
-		if err := windowsLaunchInstaller(setupExe); err != nil {
-			return windowsInstallNSIS, "", fmt.Errorf("launch installer: %w", err)
-		}
-		return windowsInstallNSIS, setupExe, nil
+		setupExe, err := startSetupInstaller(setupURL, exePath)
+		return windowsInstallNSIS, setupExe, err
 	}
 
 	if portableURL == "" {
 		if setupURL != "" {
-			zipBytes, err := httpGetBody(setupURL)
-			if err != nil {
-				return windowsInstallNSIS, "", err
-			}
-			tmpDir, err := os.MkdirTemp("", "txlogger-setup-*")
-			if err != nil {
-				return windowsInstallNSIS, "", err
-			}
-			setupExe, err := extractSetupInstaller(zipBytes, tmpDir)
-			if err != nil {
-				_ = os.RemoveAll(tmpDir)
-				return windowsInstallNSIS, "", err
-			}
-			if err := windowsLaunchInstaller(setupExe); err != nil {
-				return windowsInstallNSIS, "", fmt.Errorf("launch installer: %w", err)
-			}
-			return windowsInstallNSIS, setupExe, nil
+			setupExe, err := startSetupInstaller(setupURL, exePath)
+			return windowsInstallNSIS, setupExe, err
 		}
 		return windowsInstallPortable, "", fmt.Errorf("release %s has no Windows update asset (%s or %s)", rel.TagName, windowsPortableAsset, windowsSetupAsset)
 	}
@@ -154,6 +125,29 @@ func selfUpdateWindows(rel *Release) (windowsInstallMode, string, error) {
 		return windowsInstallPortable, "", err
 	}
 	return windowsInstallPortable, exePath, nil
+}
+
+// startSetupInstaller downloads and unpacks the installer and starts the helper
+// that runs it. The caller must quit txlogger for the installation to begin.
+func startSetupInstaller(setupURL, exePath string) (string, error) {
+	zipBytes, err := httpGetBody(setupURL)
+	if err != nil {
+		return "", err
+	}
+	tmpDir, err := os.MkdirTemp("", "txlogger-setup-*")
+	if err != nil {
+		return "", err
+	}
+	setupExe, err := extractSetupInstaller(zipBytes, tmpDir)
+	if err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", err
+	}
+	if err := windowsLaunchInstaller(os.Getpid(), setupExe, exePath); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		return "", fmt.Errorf("launch installer: %w", err)
+	}
+	return setupExe, nil
 }
 
 // extractSetupInstaller extracts txlogger_setup.exe from txlogger_setup.zip

@@ -183,8 +183,9 @@ func CompareVersions(a, b string) int {
 }
 
 // CheckOnStartup checks for a newer release in the background without blocking
-// startup or showing dialogs when offline or already up to date.
-func CheckOnStartup(a fyne.App, mw fyne.Window) {
+// startup or showing dialogs when offline or already up to date. quit must shut
+// txlogger down cleanly; it is called when an update needs a restart.
+func CheckOnStartup(a fyne.App, mw fyne.Window, quit func()) {
 	go func() {
 		latest, err := GetLatest()
 		if err != nil {
@@ -192,13 +193,15 @@ func CheckOnStartup(a fyne.App, mw fyne.Window) {
 		}
 		if CompareVersions(latest.TagName, CurrentVersion(a)) > 0 {
 			fyne.Do(func() {
-				showUpdateDialog(a, mw, latest)
+				showUpdateDialog(a, mw, latest, quit)
 			})
 		}
 	}()
 }
 
-func UpdateCheck(a fyne.App, mw fyne.Window) {
+// UpdateCheck checks for a newer release and always reports the result. quit is
+// used as in CheckOnStartup.
+func UpdateCheck(a fyne.App, mw fyne.Window, quit func()) {
 	latest, err := GetLatest()
 	if err != nil {
 		dialog.ShowError(err, mw)
@@ -206,13 +209,13 @@ func UpdateCheck(a fyne.App, mw fyne.Window) {
 	}
 	current := CurrentVersion(a)
 	if CompareVersions(latest.TagName, current) > 0 {
-		showUpdateDialog(a, mw, latest)
+		showUpdateDialog(a, mw, latest, quit)
 	} else {
 		dialog.ShowInformation("No update available", "You are running the latest version ("+current+")", mw)
 	}
 }
 
-func showUpdateDialog(a fyne.App, mw fyne.Window, latest *Release) {
+func showUpdateDialog(a fyne.App, mw fyne.Window, latest *Release, quit func()) {
 	current := CurrentVersion(a)
 	latestVersion := latest.TagName
 
@@ -278,7 +281,7 @@ func showUpdateDialog(a fyne.App, mw fyne.Window, latest *Release) {
 						dlg.Hide()
 					}
 					if mode == windowsInstallNSIS {
-						a.Quit()
+						quit() // the installer is waiting for txlogger to exit
 						return
 					}
 					dialog.ShowConfirm(
@@ -287,7 +290,7 @@ func showUpdateDialog(a fyne.App, mw fyne.Window, latest *Release) {
 						func(restart bool) {
 							if restart {
 								_ = windowsScheduleRelaunch(os.Getpid(), exePath)
-								a.Quit()
+								quit()
 							}
 						},
 						mw,

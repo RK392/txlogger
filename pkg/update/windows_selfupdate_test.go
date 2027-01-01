@@ -212,9 +212,12 @@ func TestSelfUpdateWindowsNSISAndPortable(t *testing.T) {
 	}
 	windowsExecutablePath = func() (string, error) { return nsisExe, nil }
 
-	var launched string
-	windowsLaunchInstaller = func(p string) error {
-		launched = p
+	var launched, target string
+	windowsLaunchInstaller = func(pid int, p, exe string) error {
+		if pid != os.Getpid() {
+			t.Errorf("installer waits for pid %d, want our own %d", pid, os.Getpid())
+		}
+		launched, target = p, exe
 		return nil
 	}
 
@@ -228,6 +231,9 @@ func TestSelfUpdateWindowsNSISAndPortable(t *testing.T) {
 	}
 	if launched == "" || launched != setupPath {
 		t.Fatalf("launched = %q, setupPath = %q", launched, setupPath)
+	}
+	if target != nsisExe {
+		t.Errorf("relaunch target = %q, want %q", target, nsisExe)
 	}
 	if b, _ := os.ReadFile(setupPath); string(b) != "fake-nsis-installer" {
 		t.Errorf("setup exe = %q, want fake-nsis-installer", b)
@@ -279,7 +285,7 @@ func TestCheckOnStartupAndWindowsUpdateDialog(t *testing.T) {
 
 	// Running base 2.2.4 -> CheckOnStartup should prompt with v2.2.4-rk.1 and Download & Install Update button.
 	a, w := startApp(t, "2.2.4")
-	CheckOnStartup(a, w)
+	CheckOnStartup(a, w, a.Quit)
 	runQueued(t, a, func() bool { return strings.Contains(overlayTexts(w), "Update available") })
 
 	btn := findButton(w, "Download & Install Update")
@@ -295,7 +301,7 @@ func TestCheckOnStartupAndWindowsUpdateDialog(t *testing.T) {
 
 	// Already on v2.2.4-rk.1 -> CheckOnStartup stays completely silent.
 	a2, w2 := startApp(t, "2.2.4-rk.1")
-	CheckOnStartup(a2, w2)
+	CheckOnStartup(a2, w2, a2.Quit)
 	time.Sleep(50 * time.Millisecond)
 	if got := overlayTexts(w2); got != "" {
 		t.Errorf("CheckOnStartup showed unexpected dialog when up to date:\n%s", got)

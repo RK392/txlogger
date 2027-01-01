@@ -170,7 +170,7 @@ func (mw *MainWindow) setupMenu() {
 			settingsMenuItem,
 			fyne.NewMenuItemWithIcon("What's new", theme.InfoIcon(), mw.showWhatsNew),
 			fyne.NewMenuItemWithIcon("Check for updates", theme.ViewRefreshIcon(), func() {
-				update.UpdateCheck(mw.app, mw.Window)
+				update.UpdateCheck(mw.app, mw.Window, mw.Close)
 			}),
 		),
 		fyne.NewMenu(

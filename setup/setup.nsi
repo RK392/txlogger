@@ -40,6 +40,9 @@
   !insertmacro MUI_PAGE_STARTMENU Application $StartMenuFolder
   
   !insertmacro MUI_PAGE_INSTFILES
+
+  !define MUI_FINISHPAGE_RUN "$InstDir\txlogger.exe"
+  !insertmacro MUI_PAGE_FINISH
   
   !insertmacro MUI_UNPAGE_CONFIRM
   !insertmacro MUI_UNPAGE_INSTFILES
@@ -71,9 +74,37 @@ Function un.onInit
 FunctionEnd
 
 
+; A running program cannot be overwritten, and a silent install (/S, used by the
+; in-app updater) would skip the locked file without a word. Wait up to 20 s for
+; it to close, then give up before anything has been changed.
+!macro WaitUntilClosed path
+  ${If} ${FileExists} "${path}"
+    StrCpy $1 0
+    ${Do}
+      ClearErrors
+      FileOpen $0 "${path}" a
+      ${IfNot} ${Errors}
+        FileClose $0
+        ${ExitDo}
+      ${EndIf}
+      ${If} $1 >= 40
+        MessageBox MB_OK|MB_ICONSTOP "${path} is still in use. Close txlogger and try again." /SD IDOK
+        Abort "${path} is still in use."
+      ${EndIf}
+      IntOp $1 $1 + 1
+      Sleep 500
+    ${Loop}
+  ${EndIf}
+!macroend
+
 Section "txlogger" SecCore
+  DetailPrint "Waiting for txlogger to close..."
+  !insertmacro WaitUntilClosed "$InstDir\txlogger.exe"
+  !insertmacro WaitUntilClosed "$InstDir\j2534proxy.exe"
+
   SetOutPath "$InstDir"
   
+  ClearErrors
   ;ADD YOUR OWN FILES HERE...
   FILE ..\j2534proxy.exe
   FILE ..\txlogger.exe
@@ -81,6 +112,9 @@ Section "txlogger" SecCore
   FILE ..\vcpkg\packages\libusb_x64-windows\bin\libusb-1.0.dll
   FILE C:\Progra~2\Kvaser\Canlib\bin_x64\canlib32.dll
   FILE ..\debug.bat
+  ${If} ${Errors}
+    Abort "Some files could not be installed."
+  ${EndIf}
   
   ;Store installation folder
   WriteRegStr HKLM "${REGPATH_UNINSTSUBKEY}" "DisplayName" "${NAME}"

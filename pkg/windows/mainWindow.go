@@ -209,7 +209,7 @@ func NewMainWindow(app fyne.App) *MainWindow {
 }
 
 func (mw *MainWindow) updateCheck() {
-	update.CheckOnStartup(mw.app, mw.Window)
+	update.CheckOnStartup(mw.app, mw.Window, mw.Close)
 }
 
 // startJ2534Proxy launches the 32-bit J2534 helper next to the executable

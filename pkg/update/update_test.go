@@ -477,7 +477,7 @@ func TestUpdateCheckNewer(t *testing.T) {
 	a, w := startApp(t, "1.1.0")
 	serveFake(t, github("v1.2.0", nil, http.StatusOK))
 
-	UpdateCheck(a, w)
+	UpdateCheck(a, w, a.Quit)
 	got := overlayTexts(w)
 	for _, want := range []string{
 		"Update available",
@@ -514,7 +514,7 @@ func TestUpdateCheckShowsReleaseNotes(t *testing.T) {
 }`)
 	})
 
-	UpdateCheck(a, w)
+	UpdateCheck(a, w, a.Quit)
 	got := overlayTexts(w)
 	for _, want := range []string{
 		"What changed",
@@ -532,7 +532,7 @@ func TestUpdateCheckUpToDate(t *testing.T) {
 	for _, version := range []string{"1.2.0", "1.3.0"} {
 		a, w := startApp(t, version)
 		serveFake(t, github("v1.2.0", nil, http.StatusOK))
-		UpdateCheck(a, w)
+		UpdateCheck(a, w, a.Quit)
 		got := overlayTexts(w)
 		if !strings.Contains(got, "No update available") || !strings.Contains(got, "You are running the latest version") {
 			t.Errorf("version %s: dialog =\n%s", version, got)
@@ -547,7 +547,7 @@ func TestUpdateCheckError(t *testing.T) {
 	http.DefaultTransport = roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("offline") })
 	defer func() { http.DefaultTransport = orig }()
 
-	UpdateCheck(a, w)
+	UpdateCheck(a, w, a.Quit)
 	got := overlayTexts(w)
 	if !strings.Contains(got, "Error") || !strings.Contains(got, "offline") || strings.Contains(got, "latest version") {
 		t.Errorf("dialog =\n%s", got)
@@ -561,7 +561,7 @@ func TestUpdateCheckAppImage(t *testing.T) {
 	a, w := startApp(t, "1.1.0")
 	serveFake(t, github("v1.2.0", []byte("new image"), http.StatusOK))
 
-	UpdateCheck(a, w)
+	UpdateCheck(a, w, a.Quit)
 	btn := findButton(w, "Update AppImage now")
 	if btn == nil {
 		t.Fatalf("no AppImage update button; dialog:\n%s", overlayTexts(w))
@@ -586,7 +586,7 @@ func TestUpdateCheckAppImageFails(t *testing.T) {
 	a, w := startApp(t, "1.1.0")
 	serveFake(t, github("v1.2.0", nil, http.StatusInternalServerError))
 
-	UpdateCheck(a, w)
+	UpdateCheck(a, w, a.Quit)
 	btn := findButton(w, "Update AppImage now")
 	if btn == nil {
 		t.Fatalf("no AppImage update button; dialog:\n%s", overlayTexts(w))
