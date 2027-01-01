@@ -71,9 +71,17 @@ func TestNewPicksLogger(t *testing.T) {
 				t.Fatal(err)
 			}
 			cl.Close()
+			// Start closes the log file but never ran here, and Windows
+			// can't remove the temp dir while the file is open.
+			if err := c.IClient.(interface{ closeLog() error }).closeLog(); err != nil {
+				t.Errorf("closing the log: %v", err)
+			}
 		})
 	}
 }
+
+// closeLog closes the log file of a logger that was never started.
+func (bl *BaseLogger) closeLog() error { return bl.lw.Close() }
 
 // An ECU without a logger (for the device in use) is refused before a log
 // file is created.

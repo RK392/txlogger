@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -303,13 +304,20 @@ func (a *urlApp) OpenURL(u *url.URL) error {
 	return a.err
 }
 
+// setTempDir points os.TempDir at dir: TMPDIR on Linux, TMP on Windows.
+func setTempDir(t *testing.T, dir string) {
+	t.Helper()
+	t.Setenv("TMPDIR", dir)
+	t.Setenv("TMP", dir)
+}
+
 // newListFixture renders a reader in a window on the test goroutine (no
 // background work involved) with a recording app and temp dir.
 func newListFixture(t *testing.T) (*DTCReader, *urlApp, *recorder, fyne.Window) {
 	t.Helper()
 	app := &urlApp{App: test.NewTempApp(t)}
 	fyne.SetCurrentApp(app)
-	t.Setenv("TMPDIR", t.TempDir())
+	setTempDir(t, t.TempDir())
 	rec := &recorder{}
 	d := New(func() symbol.FirmwareFile { return nil }, func() string { return "T7" },
 		func() (gocan.Adapter, error) { return nil, errors.New("unused") }, rec.log, rec.err)
@@ -396,10 +404,15 @@ func renderedDoc(t *testing.T, u *url.URL) string {
 	if u.Scheme != "file" {
 		t.Fatalf("URL scheme %q, want file", u.Scheme)
 	}
-	if dir := filepath.Dir(u.Path); dir != os.Getenv("TMPDIR") {
+	path := u.Path
+	if runtime.GOOS == "windows" {
+		path = strings.TrimPrefix(path, "/") // /C:/dir/file
+	}
+	path = filepath.FromSlash(path)
+	if dir := filepath.Dir(path); dir != os.Getenv("TMPDIR") {
 		t.Errorf("document written to %s, want the temp dir %s", dir, os.Getenv("TMPDIR"))
 	}
-	b, err := os.ReadFile(u.Path)
+	b, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -514,7 +527,7 @@ func TestOpenWISDocFailures(t *testing.T) {
 
 	t.Run("temp dir missing", func(t *testing.T) {
 		d, app, rec, _ := newListFixture(t)
-		t.Setenv("TMPDIR", filepath.Join(t.TempDir(), "missing"))
+		setTempDir(t, filepath.Join(t.TempDir(), "missing"))
 		d.openWISDoc(good)
 		if err := rec.onlyErr(t); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("error %v, want not-exist", err)

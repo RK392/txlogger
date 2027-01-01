@@ -186,11 +186,15 @@ func TestOpenHandlerShowOnly(t *testing.T) {
 func TestOpenHandlerMissingCSVSingleError(t *testing.T) {
 	_, w := mainWindow(t)
 	path := filepath.Join(t.TempDir(), "gone.csv")
+	_, openErr := os.Open(path) // the wording differs between systems
+	if openErr == nil {
+		t.Fatalf("%s exists", path)
+	}
 	off := debugLogSize()
 	CreateIPCRouter(w)["open"](path)
 	runUI()
 	log := debugLogSince(t, off)
-	if !strings.Contains(log, "open "+path+": no such file or directory") {
+	if !strings.Contains(log, openErr.Error()) {
 		t.Errorf("debug log does not report the open error for %s:\n%s", path, log)
 	}
 	if strings.Contains(log, "failed to open log file") {

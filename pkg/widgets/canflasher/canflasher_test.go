@@ -540,8 +540,13 @@ func TestDump(t *testing.T) {
 				if len(entries) != 0 {
 					t.Errorf("files written: %v", entries)
 				}
-				if tt.file == "missing/dir/dump" && !strings.Contains(strings.Join(r.logLines(), "\n"), "no such file") {
-					t.Errorf("log %q does not report the write error", r.logLines())
+				if tt.file == "missing/dir/dump" {
+					// The wording differs between systems.
+					_, err := os.Create(filepath.Join(dir, tt.file+".bin"))
+					if err == nil {
+						t.Fatal("the missing directory exists")
+					}
+					r.wantLog(err.Error())
 				}
 				return
 			}
@@ -607,8 +612,12 @@ func TestUnreadableFile(t *testing.T) {
 	missing := filepath.Join(t.TempDir(), "gone.bin")
 	r.onUI(func() { r.w.ecuFlash(missing) })
 	r.onUI(func() { r.w.ecuRecover(missing) })
+	_, err := os.ReadFile(missing) // the wording differs between systems
+	if err == nil {
+		t.Fatalf("%s exists", missing)
+	}
 	got := r.logLines()
-	if len(got) != 2 || !strings.Contains(got[0], "no such file") || !strings.Contains(got[1], "no such file") {
+	if len(got) != 2 || !strings.Contains(got[0], err.Error()) || !strings.Contains(got[1], err.Error()) {
 		t.Errorf("log = %q, want two read errors", got)
 	}
 	r.wantCalls()

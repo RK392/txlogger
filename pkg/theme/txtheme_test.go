@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"fyne.io/fyne/v2"
@@ -156,7 +157,17 @@ func TestLoadErrorsFallBackToTxTheme(t *testing.T) {
 			write(dir, `{"Colors":{"background":"not-a-color"}}`)
 			return filepath.Join(dir, "x.AppImage")
 		},
+		"theme.json is a directory": func(t *testing.T) string {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, "theme.json"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			return filepath.Join(dir, "x.AppImage")
+		},
 		"directory is a file": func(t *testing.T) string {
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows reports this as a missing file, which is not an error")
+			}
 			dir := t.TempDir()
 			file := filepath.Join(dir, "file")
 			if err := os.WriteFile(file, nil, 0o644); err != nil {

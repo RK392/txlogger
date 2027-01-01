@@ -11,7 +11,16 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"go.bug.st/serial"
 )
+
+// portMissing reports whether err says the port doesn't exist: the serial
+// library passes on the file error on Linux but has its own on Windows.
+func portMissing(err error) bool {
+	var pe *serial.PortError
+	return errors.Is(err, fs.ErrNotExist) || errors.As(err, &pe) && pe.Code() == serial.PortNotFound
+}
 
 func TestProcessBytes(t *testing.T) {
 	// packet builds an ISP2 packet of n words: header, one lambda sub-packet
@@ -311,7 +320,7 @@ func TestStartTxbridge(t *testing.T) {
 func TestStartMissingPort(t *testing.T) {
 	c, _ := NewISP2Client(filepath.Join(t.TempDir(), "ttyUSB9"), func(string) {})
 	err := c.Start(context.Background())
-	if !errors.Is(err, fs.ErrNotExist) || !strings.HasPrefix(err.Error(), "failed to open serial port: ") {
+	if !portMissing(err) || !strings.HasPrefix(err.Error(), "failed to open serial port: ") {
 		t.Fatalf("Start error = %v, want a failed to open serial port error wrapping does-not-exist", err)
 	}
 	if c.getPort() != nil {

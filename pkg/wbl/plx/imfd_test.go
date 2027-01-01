@@ -9,7 +9,16 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"go.bug.st/serial"
 )
+
+// portMissing reports whether err says the port doesn't exist: the serial
+// library passes on the file error on Linux but has its own on Windows.
+func portMissing(err error) bool {
+	var pe *serial.PortError
+	return errors.Is(err, fs.ErrNotExist) || errors.As(err, &pe) && pe.Code() == serial.PortNotFound
+}
 
 // plxPacket builds one 5-byte sensor packet: 12-bit address, instance and
 // 12-bit data, six bits per byte.
@@ -348,7 +357,7 @@ func TestStopIdempotent(t *testing.T) {
 // Start returns the open error when the port doesn't exist.
 func TestStartMissingPort(t *testing.T) {
 	c, _ := NewIMFDClient(filepath.Join(t.TempDir(), "ttyUSB9"), nil, func(string) {})
-	if err := c.Start(context.Background()); !errors.Is(err, fs.ErrNotExist) {
+	if err := c.Start(context.Background()); !portMissing(err) {
 		t.Fatalf("Start error = %v, want a does-not-exist error", err)
 	}
 }
