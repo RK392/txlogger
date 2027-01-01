@@ -86,6 +86,13 @@ type MainWindow struct {
 	// tried first when logging so ECUs with a patched/custom algorithm unlock.
 	seedKey *t7kwp.SeedKey
 
+	// binVersion is the software version in the loaded T7 binary's header,
+	// compared with the ECU's before any write.
+	binVersion string
+
+	ecuRestorers []ecuRestorer // windows that may have temporary limits in the ECU
+	restoring    bool          // a restore before closing is in progress
+
 	dlc             datalogger.IClient
 	dlcCancel       context.CancelFunc
 	dlcDone         chan struct{}
@@ -594,7 +601,7 @@ func (mw *MainWindow) LoadSymbolsFromFile(filename string) error {
 	mw.app.Preferences().SetString(prefsLastBinFile, filename)
 	mw.addRecent(filename)
 
-	mw.captureSeedKey(ecuType, data)
+	mw.captureT7BinInfo(ecuType, data)
 	mw.LoadSymbols(symbols, ecuType.String())
 	// mw.selects.ecuSelect.SetSelected(ecuType.String())
 	// mw.fw = symbols
@@ -611,20 +618,22 @@ func (mw *MainWindow) LoadSymbolsFromBytes(filename string, data []byte) error {
 	mw.SetTitle(filepath.Base(filename))
 	mw.app.Preferences().SetString(prefsLastBinFile, filename)
 
-	mw.captureSeedKey(ecuType, data)
+	mw.captureT7BinInfo(ecuType, data)
 	mw.LoadSymbols(symbols, ecuType.String())
 	return nil
 }
 
-// captureSeedKey reads the T7 SecurityAccess algorithm (XOR/SUB) out of the
+// captureT7BinInfo reads the T7 SecurityAccess algorithm (XOR/SUB) out of the
 // loaded binary so logging can unlock ECUs flashed with a patched/custom
-// algorithm. Cleared for non-T7 or when the routine isn't found (falls back to
+// algorithm, and the software version writes are checked against. Cleared for non-T7 or when the routine isn't found (falls back to
 // the stock pairs).
-func (mw *MainWindow) captureSeedKey(ecuType symbol.ECUType, data []byte) {
+func (mw *MainWindow) captureT7BinInfo(ecuType symbol.ECUType, data []byte) {
 	mw.seedKey = nil
+	mw.binVersion = ""
 	if ecuType != symbol.ECU_T7 {
 		return
 	}
+	mw.binVersion = t7BinVersion(data)
 	_, xor, sub, err := seedkey.Find(data)
 	if err != nil {
 		return

@@ -1,6 +1,7 @@
 package update
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -25,6 +26,9 @@ const (
 	downloadURL = "https://github.com/RK392/txlogger/releases/download/v1.2.0/txlogger-x86_64.AppImage"
 )
 
+// digestOf is the checksum GitHub publishes for an asset with content b.
+func digestOf(b []byte) string { return fmt.Sprintf("sha256:%x", sha256.Sum256(b)) }
+
 // releaseJSON is a trimmed GitHub "latest release" reply for tag.
 func releaseJSON(tag string) string {
 	return fmt.Sprintf(`{
@@ -36,9 +40,9 @@ func releaseJSON(tag string) string {
   "author": {"login": "RK392", "id": 1},
   "assets": [
     {"name": "txlogger.zip", "size": 10, "browser_download_url": "https://github.com/RK392/txlogger/releases/download/%s/txlogger.zip"},
-    {"name": "txlogger-x86_64.AppImage", "size": 20, "browser_download_url": %q}
+    {"name": "txlogger-x86_64.AppImage", "size": 20, "browser_download_url": %q, "digest": %q}
   ]
-}`, tag, tag, tag, tag, downloadURL)
+}`, tag, tag, tag, tag, downloadURL, digestOf([]byte("new image")))
 }
 
 // fakeGitHub routes every request made through http.DefaultTransport (and so
@@ -255,6 +259,24 @@ func TestSelfUpdateAppImage(t *testing.T) {
 		}
 	}
 	assertOnly(t, filepath.Dir(target), filepath.Base(target))
+}
+
+// A download that does not match the published checksum, or has none to
+// match, leaves the running AppImage alone.
+func TestSelfUpdateAppImageVerifiesChecksum(t *testing.T) {
+	for name, digest := range map[string]string{"mismatch": digestOf([]byte("other image")), "missing": "", "unknown kind": "md5:00"} {
+		rel := release(t)
+		rel.Assets[1].Digest = digest
+		target := appImage(t, "old image")
+		serveFake(t, github("v1.2.0", []byte("new image"), http.StatusOK))
+		if err := selfUpdateAppImage(rel); err == nil || !strings.Contains(err.Error(), "checksum") {
+			t.Errorf("%s: err = %v, want a checksum error", name, err)
+		}
+		if b, _ := os.ReadFile(target); string(b) != "old image" {
+			t.Errorf("%s: target = %q, want it untouched", name, b)
+		}
+		assertOnly(t, filepath.Dir(target), filepath.Base(target))
+	}
 }
 
 // errBody fails after returning some bytes, like a connection dropped mid

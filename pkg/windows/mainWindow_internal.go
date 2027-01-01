@@ -41,7 +41,17 @@ func newOtoContext() *oto.Context {
 }
 */
 
+// Close shuts txlogger down, first restoring any temporary limits Live Tune or
+// Base Boost left in the ECU.
 func (mw *MainWindow) Close() {
+	if needsRestore(mw.ecuRestorers) {
+		mw.restoreThenClose()
+		return
+	}
+	mw.closeNow()
+}
+
+func (mw *MainWindow) closeNow() {
 	sz := mw.Canvas().Size()
 	mw.app.Preferences().SetFloat(prefsWindowW, float64(sz.Width))
 	mw.app.Preferences().SetFloat(prefsWindowH, float64(sz.Height))

@@ -1,6 +1,7 @@
 package update
 
 import (
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"net/http"
@@ -21,16 +22,11 @@ func selfUpdateAppImage(rel *Release) error {
 	if target == "" {
 		return fmt.Errorf("not running as an AppImage")
 	}
-	var dl string
-	for _, a := range rel.Assets {
-		if a.Name == appImageAsset {
-			dl = a.BrowserDownloadURL
-		}
-	}
-	if dl == "" {
+	asset := findReleaseAsset(rel, appImageAsset)
+	if asset == nil {
 		return fmt.Errorf("release %s has no %s", rel.TagName, appImageAsset)
 	}
-	resp, err := http.Get(dl)
+	resp, err := http.Get(asset.BrowserDownloadURL)
 	if err != nil {
 		return err
 	}
@@ -43,11 +39,15 @@ func selfUpdateAppImage(rel *Release) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := io.Copy(tmp, resp.Body); err != nil {
+	h := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(tmp, h), resp.Body); err != nil {
 		tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := asset.verify(h.Sum(nil)); err != nil {
 		return err
 	}
 	if err := os.Chmod(tmp.Name(), 0o755); err != nil {

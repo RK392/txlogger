@@ -1,8 +1,10 @@
 package livetune
 
 import (
+	"errors"
 	"fmt"
 	"slices"
+	"sync"
 
 	symbol "github.com/roffe/ecusymbol"
 )
@@ -19,42 +21,38 @@ const (
 
 var maxAirmassSymbols = []string{MaxAirmassAuSymbol, MaxAirmassSymbol}
 
-// MaxAirClamp snapshots the original BstKnkCal.MaxAirmassAu and
-// BstKnkCal.MaxAirmass tables and clamps every cell to
-// min(original[i], targetMgC) in SRAM with read-back verification.
+// MaxAirClamp temporarily clamps every cell of BstKnkCal.MaxAirmassAu and
+// BstKnkCal.MaxAirmass to min(original[i], targetMgC) in SRAM with read-back
+// verification. The shadow binary always keeps the original tables, so the
+// clamp can never end up in a saved .bin.
 type MaxAirClamp struct {
 	session *Session
 
-	origSnapshots map[string][]float64 // backed-up original values per symbol
-	modified      bool
+	opMu sync.Mutex // serializes clamp / restore SRAM sequences
+
+	mu            sync.Mutex      // guards the fields below, never held across SRAM I/O
+	touched       map[string]bool // tables that may hold clamped values in SRAM
 	clampedTarget float64
 }
 
 // NewMaxAirClamp creates a MaxAirClamp bound to session.
 func NewMaxAirClamp(session *Session) *MaxAirClamp {
-	return &MaxAirClamp{
-		session:       session,
-		origSnapshots: make(map[string][]float64),
-	}
+	return &MaxAirClamp{session: session, touched: make(map[string]bool)}
 }
 
-// IsModified reports whether BstKnkCal.MaxAirmassAu / MaxAirmass have been clamped in this session.
+// IsModified reports whether either table may hold clamped values in SRAM,
+// including after a clamp that failed partway.
 func (c *MaxAirClamp) IsModified() bool {
-	return c.modified
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.touched) > 0
 }
 
 // ClampedTarget returns the last applied ceiling target airmass (mg/c).
 func (c *MaxAirClamp) ClampedTarget() float64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.clampedTarget
-}
-
-// OriginalSnapshot returns a copy of the backed-up original BstKnkCal.MaxAirmassAu values
-// (falling back to BstKnkCal.MaxAirmass if Au is absent).
-func (c *MaxAirClamp) OriginalSnapshot() []float64 {
-	if snap, ok := c.origSnapshots[MaxAirmassAuSymbol]; ok {
-		return slices.Clone(snap)
-	}
-	return slices.Clone(c.origSnapshots[MaxAirmassSymbol])
 }
 
 func (c *MaxAirClamp) resolveSymbols() ([]*symbol.Symbol, error) {
@@ -74,68 +72,91 @@ func (c *MaxAirClamp) resolveSymbols() ([]*symbol.Symbol, error) {
 	return syms, nil
 }
 
-// ClampMaxAirmass backs up the original BstKnkCal.MaxAirmassAu and
-// BstKnkCal.MaxAirmass tables on first use, writes min(original[i], targetMgC)
-// to every cell in SRAM (never raising any cell above its flash value,
-// preserving knock-pullback safety on negative-offset columns), and verifies
-// each write via SRAM read-back.
+// ClampMaxAirmass writes min(original[i], targetMgC) to every cell of
+// BstKnkCal.MaxAirmassAu and BstKnkCal.MaxAirmass in SRAM (never raising any
+// cell above its original value, preserving knock-pullback safety on
+// negative-offset columns), and verifies each write via SRAM read-back.
 func (c *MaxAirClamp) ClampMaxAirmass(targetMgC float64) error {
 	if targetMgC <= 0 {
 		return fmt.Errorf("target airmass must be positive (got %.1f)", targetMgC)
 	}
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
 	syms, err := c.resolveSymbols()
 	if err != nil {
 		return err
 	}
 	for _, sym := range syms {
-		if _, saved := c.origSnapshots[sym.Name]; !saved {
-			c.origSnapshots[sym.Name] = slices.Clone(sym.Float64s())
-		}
-		orig := c.origSnapshots[sym.Name]
-		updated := slices.Clone(orig)
+		updated := slices.Clone(sym.Float64s())
 		for i, v := range updated {
-			if v > targetMgC {
-				updated[i] = targetMgC
-			}
+			updated[i] = min(v, targetMgC)
 		}
 		payload := sym.EncodeFloat64s(updated)
-		if err := c.session.UploadSymbolWithRetry(sym.Name, payload, DefaultMaxRetries, DefaultRetryDelaysMS); err != nil {
+
+		// Mark the table before writing: a write that fails may still have
+		// reached the ECU and must be undone by a restore.
+		c.mu.Lock()
+		before := c.touched[sym.Name]
+		c.touched[sym.Name] = true
+		c.mu.Unlock()
+		if err := c.session.WriteRuntimeSRAMWithRetry(sym.Name, payload, DefaultMaxRetries, DefaultRetryDelaysMS, false); err != nil {
+			if notSent(err) && !before {
+				c.mu.Lock()
+				delete(c.touched, sym.Name)
+				c.mu.Unlock()
+			}
 			return err
 		}
 		if err := c.session.VerifySRAMBytes(sym.Name, payload); err != nil {
 			return err
 		}
 	}
-	c.modified = true
+	c.mu.Lock()
 	c.clampedTarget = targetMgC
+	c.mu.Unlock()
 	return nil
 }
 
-// RestoreOriginalMaxAirmass restores the backed-up original
-// BstKnkCal.MaxAirmassAu and BstKnkCal.MaxAirmass tables to SRAM and verifies
-// each restore via SRAM read-back.
+// RestoreOriginalMaxAirmass writes the original tables back to SRAM and
+// verifies each via read-back. It is allowed while writes are disarmed, tries
+// every clamped table even if one fails, and keeps a failed one marked so a
+// later call retries it.
 func (c *MaxAirClamp) RestoreOriginalMaxAirmass() error {
-	if !c.modified || len(c.origSnapshots) == 0 {
+	c.opMu.Lock()
+	defer c.opMu.Unlock()
+	if !c.IsModified() {
 		return nil
 	}
 	syms, err := c.resolveSymbols()
 	if err != nil {
 		return err
 	}
+	var errs []error
 	for _, sym := range syms {
-		orig, ok := c.origSnapshots[sym.Name]
-		if !ok || len(orig) == 0 {
+		c.mu.Lock()
+		touched := c.touched[sym.Name]
+		c.mu.Unlock()
+		if !touched {
 			continue
 		}
-		payload := sym.EncodeFloat64s(orig)
-		if err := c.session.UploadSymbolWithRetry(sym.Name, payload, DefaultMaxRetries, DefaultRetryDelaysMS); err != nil {
-			return err
+		orig := slices.Clone(sym.Bytes())
+		if err := c.session.WriteRuntimeSRAMWithRetry(sym.Name, orig, DefaultMaxRetries, DefaultRetryDelaysMS, true); err != nil {
+			errs = append(errs, err)
+			continue
 		}
-		if err := c.session.VerifySRAMBytes(sym.Name, payload); err != nil {
-			return err
+		if err := c.session.VerifySRAMBytes(sym.Name, orig); err != nil {
+			errs = append(errs, err)
+			continue
 		}
+		c.mu.Lock()
+		delete(c.touched, sym.Name)
+		c.mu.Unlock()
 	}
-	c.modified = false
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	c.mu.Lock()
 	c.clampedTarget = 0
+	c.mu.Unlock()
 	return nil
 }

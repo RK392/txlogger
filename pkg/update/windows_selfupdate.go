@@ -46,23 +46,25 @@ func defaultExecutablePath() (string, error) {
 	return p, nil
 }
 
-func findReleaseAsset(rel *Release, name string) string {
+// findReleaseAsset returns the named asset of rel, or nil if it has none that
+// can be downloaded.
+func findReleaseAsset(rel *Release, name string) *Assets {
 	if rel == nil {
-		return ""
+		return nil
 	}
-	for _, a := range rel.Assets {
-		if strings.EqualFold(a.Name, name) {
-			return a.BrowserDownloadURL
+	for i := range rel.Assets {
+		if a := &rel.Assets[i]; strings.EqualFold(a.Name, name) && a.BrowserDownloadURL != "" {
+			return a
 		}
 	}
-	return ""
+	return nil
 }
 
 func canSelfUpdateWindows(rel *Release) bool {
 	if !isWindowsPlatform() || rel == nil {
 		return false
 	}
-	return findReleaseAsset(rel, windowsPortableAsset) != "" || findReleaseAsset(rel, windowsSetupAsset) != ""
+	return findReleaseAsset(rel, windowsPortableAsset) != nil || findReleaseAsset(rel, windowsSetupAsset) != nil
 }
 
 // detectWindowsInstallMode reports whether exePath appears to be an NSIS
@@ -100,23 +102,23 @@ func selfUpdateWindows(rel *Release) (windowsInstallMode, string, error) {
 		return windowsInstallPortable, "", fmt.Errorf("locate executable: %w", err)
 	}
 	mode := detectWindowsInstallMode(exePath)
-	portableURL := findReleaseAsset(rel, windowsPortableAsset)
-	setupURL := findReleaseAsset(rel, windowsSetupAsset)
+	portable := findReleaseAsset(rel, windowsPortableAsset)
+	setup := findReleaseAsset(rel, windowsSetupAsset)
 
-	if mode == windowsInstallNSIS && setupURL != "" {
-		setupExe, err := startSetupInstaller(setupURL, exePath)
+	if mode == windowsInstallNSIS && setup != nil {
+		setupExe, err := startSetupInstaller(setup, exePath)
 		return windowsInstallNSIS, setupExe, err
 	}
 
-	if portableURL == "" {
-		if setupURL != "" {
-			setupExe, err := startSetupInstaller(setupURL, exePath)
+	if portable == nil {
+		if setup != nil {
+			setupExe, err := startSetupInstaller(setup, exePath)
 			return windowsInstallNSIS, setupExe, err
 		}
 		return windowsInstallPortable, "", fmt.Errorf("release %s has no Windows update asset (%s or %s)", rel.TagName, windowsPortableAsset, windowsSetupAsset)
 	}
 
-	zipBytes, err := httpGetBody(portableURL)
+	zipBytes, err := downloadAsset(portable)
 	if err != nil {
 		return windowsInstallPortable, "", err
 	}
@@ -129,8 +131,8 @@ func selfUpdateWindows(rel *Release) (windowsInstallMode, string, error) {
 
 // startSetupInstaller downloads and unpacks the installer and starts the helper
 // that runs it. The caller must quit txlogger for the installation to begin.
-func startSetupInstaller(setupURL, exePath string) (string, error) {
-	zipBytes, err := httpGetBody(setupURL)
+func startSetupInstaller(setup *Assets, exePath string) (string, error) {
+	zipBytes, err := downloadAsset(setup)
 	if err != nil {
 		return "", err
 	}

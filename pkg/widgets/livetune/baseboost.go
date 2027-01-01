@@ -848,6 +848,7 @@ type BaseBoostLock struct {
 	session *Session
 
 	engaged      atomic.Bool // lock-free so TOPIC_FRAME and UI never deadlock with Engage/Restore
+	touched      atomic.Bool // SRAM may hold lock values, even if Engage failed partway
 	origSTEnable []byte
 	origAdapEn   []byte
 	origSTVal    float64
@@ -881,7 +882,14 @@ func (l *BaseBoostLock) IsEngaged() bool {
 	return l.engaged.Load()
 }
 
-// Engage locks the ECU into base-boost mode (2.0% PWM) via verified SRAM writes.
+// NeedsRestore reports whether SRAM may hold any lock value: while the lock is
+// engaged or engaging, and after an Engage or Restore that failed partway.
+func (l *BaseBoostLock) NeedsRestore() bool {
+	return l.touched.Load()
+}
+
+// Engage locks the ECU into base-boost mode (2.0% PWM) via verified SRAM
+// writes. If any step fails, normal boost is restored before it returns.
 func (l *BaseBoostLock) Engage() error {
 	l.opMu.Lock()
 	defer l.opMu.Unlock()
@@ -922,34 +930,43 @@ func (l *BaseBoostLock) Engage() error {
 		l.hasOrigAdap = true
 		l.origAdapEn = orig
 	}
-	origST := slices.Clone(l.origSTEnable)
-	origAdap := slices.Clone(l.origAdapEn)
 	l.mu.Unlock()
+
+	// Mark SRAM as touched before the first write: a write that fails may still
+	// have reached the ECU.
+	before := l.touched.Swap(true)
+	fail := func(err error) error {
+		if notSent(err) && !before {
+			l.touched.Store(false)
+			return err
+		}
+		if rerr := l.restoreLocked(); rerr != nil {
+			return fmt.Errorf("%w (normal boost could NOT be restored: %v)", err, rerr)
+		}
+		return fmt.Errorf("%w (normal boost restored)", err)
+	}
 
 	// 1. Freeze boost adaptation while on wastegate spring pressure.
 	if adapSym != nil {
 		zeroAdap := adapSym.EncodeFloat64s([]float64{0})
 		if err := l.session.WriteRuntimeSRAMWithRetry("BoostCal.EnableBoostAdap", zeroAdap, DefaultMaxRetries, DefaultRetryDelaysMS, false); err != nil {
-			return fmt.Errorf("freeze BoostCal.EnableBoostAdap failed: %w", err)
+			return fail(fmt.Errorf("freeze BoostCal.EnableBoostAdap failed: %w", err))
 		}
+		before = true
 	}
 
 	// 2. Disable BoostCal.ST_Enable so 0x0001B5E0 jumps to 0x0001B882.
 	zeroST := stSym.EncodeFloat64s([]float64{0})
 	if err := l.session.WriteRuntimeSRAMWithRetry("BoostCal.ST_Enable", zeroST, DefaultMaxRetries, DefaultRetryDelaysMS, false); err != nil {
-		return fmt.Errorf("disable BoostCal.ST_Enable failed: %w", err)
+		return fail(fmt.Errorf("disable BoostCal.ST_Enable failed: %w", err))
 	}
+	before = true
 
 	// 3. CRITICAL: Immediately force BoostProt.PWMCalc = 20 (2.0% PWM) so
 	// stale 98% NoiseReduction PWM is NEVER sent to the BPC!
 	pwm20 := pwmSym.EncodeFloat64s([]float64{BaseBoostPWMRaw})
 	if err := l.session.WriteRuntimeSRAMWithRetry("BoostProt.PWMCalc", pwm20, DefaultMaxRetries, DefaultRetryDelaysMS, false); err != nil {
-		// Emergency rollback: restore BoostCal.ST_Enable immediately!
-		_ = l.session.WriteRuntimeSRAMWithRetry("BoostCal.ST_Enable", origST, DefaultMaxRetries, DefaultRetryDelaysMS, true)
-		if adapSym != nil && len(origAdap) > 0 {
-			_ = l.session.WriteRuntimeSRAMWithRetry("BoostCal.EnableBoostAdap", origAdap, DefaultMaxRetries, DefaultRetryDelaysMS, true)
-		}
-		return fmt.Errorf("CRITICAL: failed to set BoostProt.PWMCalc=20 after ST_Enable=0 (rolled back ST_Enable): %w", err)
+		return fail(fmt.Errorf("CRITICAL: failed to set BoostProt.PWMCalc=20 after ST_Enable=0: %w", err))
 	}
 
 	// 4. Clear stale ST_PWM2Perc (often 1 when armed while stationary) so
@@ -960,8 +977,7 @@ func (l *BaseBoostLock) Engage() error {
 
 	// 5. Verify both ST_Enable == 0 and PWMCalc == 20 via SRAM readback.
 	if err := l.session.VerifySRAMBytes("BoostCal.ST_Enable", zeroST); err != nil {
-		_ = l.session.WriteRuntimeSRAMWithRetry("BoostCal.ST_Enable", origST, DefaultMaxRetries, DefaultRetryDelaysMS, true)
-		return fmt.Errorf("verify BoostCal.ST_Enable=0 failed (rolled back): %w", err)
+		return fail(fmt.Errorf("verify BoostCal.ST_Enable=0 failed: %w", err))
 	}
 	if err := l.session.VerifySRAMBytes("BoostProt.PWMCalc", pwm20); err != nil {
 		// Re-write once before aborting (covers rare race between step 2 & 3).
@@ -969,8 +985,7 @@ func (l *BaseBoostLock) Engage() error {
 			err = l.session.VerifySRAMBytes("BoostProt.PWMCalc", pwm20)
 		}
 		if err != nil {
-			_ = l.session.WriteRuntimeSRAMWithRetry("BoostCal.ST_Enable", origST, DefaultMaxRetries, DefaultRetryDelaysMS, true)
-			return fmt.Errorf("CRITICAL: verify BoostProt.PWMCalc=20 failed (rolled back ST_Enable): %w", err)
+			return fail(fmt.Errorf("CRITICAL: verify BoostProt.PWMCalc=20 failed: %w", err))
 		}
 	}
 
@@ -992,12 +1007,22 @@ func (l *BaseBoostLock) ReassertBasePWM() error {
 }
 
 // Restore re-enables BoostCal.ST_Enable and BoostCal.EnableBoostAdap in SRAM
-// using their original flash bytes. Safe to call even when disarmed.
+// using their original flash bytes. Safe to call even when disarmed, and a
+// no-op when NeedsRestore is false. It waits for an Engage in progress.
 func (l *BaseBoostLock) Restore() error {
 	l.opMu.Lock()
 	defer l.opMu.Unlock()
+	return l.restoreLocked()
+}
+
+// restoreLocked does the work of Restore; opMu must be held.
+func (l *BaseBoostLock) restoreLocked() error {
+	if !l.touched.Load() {
+		return nil
+	}
 	if l.session == nil || l.session.ShadowFW() == nil {
 		l.engaged.Store(false)
+		l.touched.Store(false)
 		return nil
 	}
 	fw := l.session.ShadowFW()
@@ -1025,6 +1050,8 @@ func (l *BaseBoostLock) Restore() error {
 		}
 		if err := l.session.WriteRuntimeSRAMWithRetry("BoostCal.EnableBoostAdap", restoreAdap, DefaultMaxRetries, DefaultRetryDelaysMS, true); err != nil {
 			errs = append(errs, err.Error())
+		} else if err := l.session.VerifySRAMBytes("BoostCal.EnableBoostAdap", restoreAdap); err != nil {
+			errs = append(errs, err.Error())
 		}
 	}
 
@@ -1032,6 +1059,7 @@ func (l *BaseBoostLock) Restore() error {
 		return fmt.Errorf("restore normal boost failed: %s", strings.Join(errs, "; "))
 	}
 	l.engaged.Store(false)
+	l.touched.Store(false)
 	return nil
 }
 

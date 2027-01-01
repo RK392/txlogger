@@ -213,6 +213,10 @@ func (mw *MainWindow) showECUUploadDialog(title string, items []ecuUploadItem, s
 		mw.Error(fmt.Errorf("not connected to ECU — start logging/connect to ECU first"))
 		return
 	}
+	if err := mw.ecuWriter().WriteBlocked(); err != nil {
+		mw.Error(err)
+		return
+	}
 	if len(items) == 0 {
 		msg := "No RAM-writable symbols to upload."
 		if len(skipped) > 0 {
@@ -266,7 +270,7 @@ func (mw *MainWindow) showECUUploadDialog(title string, items []ecuUploadItem, s
 		closeBtn.Disable()
 		cancelBtn.Enable()
 
-		writer := mw.dlc
+		writer := mw.ecuWriter()
 		go func() {
 			results := uploadSymbolsSequential(ctx, writer, batch, ecuUploadConfig{
 				MaxRetries:  defaultUploadMaxRetries,

@@ -371,6 +371,7 @@ func newDataLogger(mw *MainWindow, device gocan.Adapter) (datalogger.IClient, st
 		Device:         device,
 		Symbols:        mw.symbolList.Symbols(),
 		SeedKey:        mw.seedKey,
+		BinVersion:     mw.binVersion,
 		Rate:           mw.settings.GetFreq(),
 		OnMessage:      mw.Log,
 		CaptureCounter: func(i int) {

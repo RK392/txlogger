@@ -194,15 +194,49 @@ func (w *BaseBoostWidget) Close() {
 	w.auto.Stop()
 	w.mu.Unlock()
 
-	if w.lock.IsEngaged() {
-		go func() {
-			w.refreshWriter()
-			_ = w.lock.Restore()
-		}()
+	w.session.Disarm()
+	if w.lock.NeedsRestore() {
+		go w.restoreAfterClose()
 	}
 	if wasActive && playAutoTuneStopSound != nil {
 		go playAutoTuneStopSound()
 	}
+}
+
+// restoreAfterClose restores normal boost once the window is gone. If that
+// fails it tells the operator and offers to retry, until it works or they decline.
+func (w *BaseBoostWidget) restoreAfterClose() {
+	err := w.RestoreECU()
+	if err == nil || w.cfg.ParentWindow == nil {
+		return
+	}
+	fyne.Do(func() {
+		dialog.ShowConfirm(
+			"Normal Boost Not Restored",
+			"Normal boost could not be restored, so the ECU may still be locked to base boost:\n"+err.Error()+
+				"\n\nMake sure logging is running, then choose Yes to try again.",
+			func(yes bool) {
+				if yes {
+					go w.restoreAfterClose()
+				}
+			},
+			w.cfg.ParentWindow,
+		)
+	})
+}
+
+// NeedsRestore reports whether the ECU may still hold base-boost lock values.
+func (w *BaseBoostWidget) NeedsRestore() bool { return w.lock.NeedsRestore() }
+
+// RestoreECU stops any calibration and restores normal boost, waiting for an
+// SRAM sequence in progress. It does nothing if the lock was never written.
+func (w *BaseBoostWidget) RestoreECU() error {
+	w.mu.Lock()
+	w.auto.Stop()
+	w.mu.Unlock()
+	w.session.Disarm()
+	w.refreshWriter()
+	return w.lock.Restore()
 }
 
 func (w *BaseBoostWidget) refreshWriter() {
@@ -504,19 +538,25 @@ func (w *BaseBoostWidget) startAuto() {
 		return
 	}
 	w.appendConsole("Engaging Base Boost Lock (EnableBoostAdap=0, ST_Enable=0, PWMCalc=20 [2.0%], ST_PWM2Perc=0)...")
+	// Arm here rather than in the goroutine, which could undo an [Esc].
+	w.session.Arm()
 	go func() {
 		defer w.ioBusy.Store(false)
 		w.refreshWriter()
-		w.session.Arm()
 		if err := w.lock.Engage(); err != nil {
 			w.appendConsole("FAILED to engage Base Boost Lock: " + err.Error())
-			if w.cfg.ParentWindow != nil {
+			if w.cfg.ParentWindow != nil && !w.session.IsDisarmed() {
 				fyne.Do(func() { dialog.ShowError(err, w.cfg.ParentWindow) })
 			}
 			w.refreshUI()
 			return
 		}
 		w.mu.Lock()
+		if w.session.IsDisarmed() {
+			// Stopped with [Esc] or closed while engaging: the restore is under way.
+			w.mu.Unlock()
+			return
+		}
 		w.offlineSamples = nil
 		w.loadedLogs = nil
 		w.auto.Start(w.bbCfg)
@@ -533,6 +573,9 @@ func (w *BaseBoostWidget) startAuto() {
 }
 
 func (w *BaseBoostWidget) stopAndRestore(reason string) {
+	// Disarm first: it aborts an Engage or upload in progress, and the restore is
+	// allowed while disarmed. Every start re-arms.
+	w.session.Disarm()
 	w.mu.Lock()
 	wasActive := w.auto.Active()
 	w.auto.Stop()
@@ -541,7 +584,7 @@ func (w *BaseBoostWidget) stopAndRestore(reason string) {
 	if reason != "" {
 		w.appendConsole(reason)
 	}
-	if w.lock.IsEngaged() {
+	if w.lock.NeedsRestore() {
 		go func() {
 			w.refreshWriter()
 			if err := w.lock.Restore(); err != nil {
@@ -569,10 +612,14 @@ func (w *BaseBoostWidget) toggleManualLock() {
 		w.appendConsole("SRAM operation already in progress...")
 		return
 	}
+	restoring := w.lock.NeedsRestore()
+	if !restoring {
+		w.session.Arm()
+	}
 	go func() {
 		defer w.ioBusy.Store(false)
 		w.refreshWriter()
-		if w.lock.IsEngaged() {
+		if restoring {
 			if err := w.lock.Restore(); err != nil {
 				w.appendConsole("Restore normal boost failed: " + err.Error())
 				if w.cfg.ParentWindow != nil {
@@ -584,10 +631,9 @@ func (w *BaseBoostWidget) toggleManualLock() {
 			w.refreshUI()
 			return
 		}
-		w.session.Arm()
 		if err := w.lock.Engage(); err != nil {
 			w.appendConsole("Manual Base Boost Lock failed: " + err.Error())
-			if w.cfg.ParentWindow != nil {
+			if w.cfg.ParentWindow != nil && !w.session.IsDisarmed() {
 				fyne.Do(func() { dialog.ShowError(err, w.cfg.ParentWindow) })
 			}
 		} else {
@@ -637,6 +683,9 @@ func (w *BaseBoostWidget) handleAutoEvent(ev *BaseBoostAutoEvent) {
 	// Enough data collected! Upload calibrated P_LimTab & I_LimTab and restore normal boost.
 	if err := w.uploadTablesAndRestore(res, ev.Generation); err != nil {
 		w.appendConsole("Auto-finish upload error: " + err.Error())
+		if w.lock.NeedsRestore() && w.cfg.ParentWindow != nil {
+			fyne.Do(func() { dialog.ShowError(err, w.cfg.ParentWindow) })
+		}
 		w.mu.Lock()
 		w.auto.Stop()
 		w.mu.Unlock()
@@ -661,6 +710,7 @@ func (w *BaseBoostWidget) finishAndUploadNow() {
 		w.appendConsole("SRAM operation already in progress...")
 		return
 	}
+	w.session.Arm()
 	go func() {
 		defer w.ioBusy.Store(false)
 		w.mu.Lock()
@@ -696,9 +746,10 @@ func (w *BaseBoostWidget) finishAndUploadNow() {
 	}()
 }
 
+// uploadTablesAndRestore never re-arms writes: if the operator has stopped the
+// calibration meanwhile, the upload is refused and only the restore runs.
 func (w *BaseBoostWidget) uploadTablesAndRestore(res BaseBoostResult, _ uint64) error {
 	w.refreshWriter()
-	w.session.Arm()
 	var uploadErr error
 	if err := w.session.UploadFloat64sWithBounds("BoostCal.P_LimTab", res.ProposedPLimTab); err != nil {
 		uploadErr = fmt.Errorf("upload BoostCal.P_LimTab: %w", err)
@@ -714,7 +765,7 @@ func (w *BaseBoostWidget) uploadTablesAndRestore(res BaseBoostResult, _ uint64) 
 	}
 
 	// Always restore normal boost regardless of whether P/I upload succeeded!
-	if w.lock.IsEngaged() {
+	if w.lock.NeedsRestore() {
 		if rerr := w.lock.Restore(); rerr != nil {
 			w.appendConsole("CRITICAL: Failed to restore BoostCal.ST_Enable=1: " + rerr.Error())
 			if uploadErr == nil {
@@ -900,7 +951,7 @@ func (w *BaseBoostWidget) revertAll() {
 		defer w.ioBusy.Store(false)
 		w.refreshWriter()
 		var errs []string
-		if w.lock.IsEngaged() {
+		if w.lock.NeedsRestore() {
 			if err := w.lock.Restore(); err != nil {
 				errs = append(errs, err.Error())
 			}

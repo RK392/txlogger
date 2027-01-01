@@ -6,6 +6,7 @@ package livetune
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
@@ -201,152 +202,140 @@ func ClampBoostRegMapValues(cur, proposed []float64, maxStepPWM float64) []float
 	return out
 }
 
+// notSentError marks a write that was refused before anything reached the ECU,
+// so callers know SRAM is unchanged and there is nothing to undo.
+type notSentError struct{ error }
+
+func (e notSentError) Unwrap() error { return e.error }
+
+func notSent(err error) bool {
+	var e notSentError
+	return errors.As(err, &e)
+}
+
+// writeBlocker is implemented by writers that can refuse every write up front,
+// e.g. because the loaded binary does not match the ECU's software.
+type writeBlocker interface{ WriteBlocked() error }
+
+// sramWrite is one validated SRAM write, ready to be sent.
+type sramWrite struct {
+	name          string
+	sym           *symbol.Symbol
+	addr          uint32
+	payload       []byte
+	writer        RAMWriter
+	allowDisarmed bool
+}
+
+// prepareWrite validates a write without sending anything. Its errors satisfy notSent.
+func (s *Session) prepareWrite(symbolName string, payload []byte, allowDisarmed bool) (*sramWrite, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.disarmed && !allowDisarmed {
+		return nil, notSentError{fmt.Errorf("live SRAM writes are disarmed (press Enter or re-arm to continue)")}
+	}
+	if s.shadowFW == nil {
+		return nil, notSentError{fmt.Errorf("no shadow binary loaded")}
+	}
+	if s.writer == nil {
+		return nil, notSentError{fmt.Errorf("no active ECU connection for SRAM write")}
+	}
+	if b, ok := s.writer.(writeBlocker); ok {
+		if err := b.WriteBlocked(); err != nil {
+			return nil, notSentError{err}
+		}
+	}
+	sym := s.shadowFW.GetByName(symbolName)
+	if sym == nil {
+		return nil, notSentError{fmt.Errorf("symbol %s not found in loaded binary", symbolName)}
+	}
+	addr, err := ResolveSRAMAddress(sym)
+	if err != nil {
+		return nil, notSentError{err}
+	}
+	if len(payload) != int(sym.Length) {
+		return nil, notSentError{fmt.Errorf("symbol %s payload length %d != expected %d", symbolName, len(payload), sym.Length)}
+	}
+	return &sramWrite{name: symbolName, sym: sym, addr: addr, payload: payload, writer: s.writer, allowDisarmed: allowDisarmed}, nil
+}
+
+// send performs w with retry backoff and returns the attempt that was ACKed.
+// Disarming the session abandons the remaining retries, unless the write is a
+// safety restore (allowDisarmed).
+func (s *Session) send(w *sramWrite, maxRetries int, retryDelaysMS []int, retryTag string) (attempt, totalAttempts int, err error) {
+	if maxRetries < 0 {
+		maxRetries = DefaultMaxRetries
+	}
+	if len(retryDelaysMS) == 0 {
+		retryDelaysMS = DefaultRetryDelaysMS
+	}
+	totalAttempts = maxRetries + 1
+	for attempt = 1; ; attempt++ {
+		if err = w.writer.SetRAM(w.addr, w.payload); err == nil {
+			return attempt, totalAttempts, nil
+		}
+		s.logFn(fmt.Sprintf("[%s %d/%d] %s @ 0x%08X failed: %v", retryTag, attempt, totalAttempts, w.name, w.addr, err))
+		if attempt == totalAttempts {
+			return attempt, totalAttempts, err
+		}
+		if delayMS := retryDelaysMS[min(attempt-1, len(retryDelaysMS)-1)]; delayMS > 0 && s.sleepFn != nil {
+			s.sleepFn(time.Duration(delayMS) * time.Millisecond)
+		}
+		if !w.allowDisarmed && s.IsDisarmed() {
+			return attempt, totalAttempts, fmt.Errorf("stopped by operator: %w", err)
+		}
+	}
+}
+
 // UploadSymbolWithRetry routes a live SRAM write through KWP2000 with retry
 // backoff. It mirrors the payload into shadow_bin and marks the symbol SYNCED
 // only after an ACK; if all attempts fail, shadow_bin stays at the last ACKed
 // state and the symbol is marked UNSYNCED.
 func (s *Session) UploadSymbolWithRetry(symbolName string, payload []byte, maxRetries int, retryDelaysMS []int) error {
-	s.mu.Lock()
-	if s.disarmed {
-		s.mu.Unlock()
-		return fmt.Errorf("live SRAM writes are disarmed (press Enter or re-arm to continue)")
-	}
-	if s.shadowFW == nil {
-		s.mu.Unlock()
-		return fmt.Errorf("no shadow binary loaded")
-	}
-	if s.writer == nil {
-		s.mu.Unlock()
-		return fmt.Errorf("no active ECU connection for SRAM write")
-	}
-	sym := s.shadowFW.GetByName(symbolName)
-	if sym == nil {
-		s.mu.Unlock()
-		return fmt.Errorf("symbol %s not found in loaded binary", symbolName)
-	}
-	addr, err := ResolveSRAMAddress(sym)
+	w, err := s.prepareWrite(symbolName, payload, false)
 	if err != nil {
-		s.mu.Unlock()
 		return err
 	}
-	if len(payload) != int(sym.Length) {
+	attempt, totalAttempts, err := s.send(w, maxRetries, retryDelaysMS, "RETRY")
+	if err != nil {
+		s.mu.Lock()
+		s.syncStates[symbolName] = SyncUnsynced
 		s.mu.Unlock()
-		return fmt.Errorf("symbol %s payload length %d != expected %d", symbolName, len(payload), sym.Length)
+		s.logFn(fmt.Sprintf("[UNSYNCED] %s @ 0x%08X failed after %d attempts: %v (shadow_bin preserved at last ACKed state)",
+			symbolName, w.addr, attempt, err))
+		return fmt.Errorf("upload %s failed after %d attempts: %w", symbolName, attempt, err)
 	}
-	writer := s.writer
-	sleepFn := s.sleepFn
-	logFn := s.logFn
-	s.mu.Unlock()
-
-	if maxRetries < 0 {
-		maxRetries = DefaultMaxRetries
-	}
-	if len(retryDelaysMS) == 0 {
-		retryDelaysMS = DefaultRetryDelaysMS
-	}
-
-	var lastErr error
-	totalAttempts := maxRetries + 1
-	for attempt := 0; attempt < totalAttempts; attempt++ {
-		if err := writer.SetRAM(addr, payload); err == nil {
-			// ACK received: snapshot original bytes (first touch only) and mirror to shadow_bin.
-			s.mu.Lock()
-			if _, saved := s.origSymBytes[symbolName]; !saved {
-				s.origSymBytes[symbolName] = slices.Clone(sym.Bytes())
-			}
-			_ = sym.SetData(slices.Clone(payload))
-			s.syncStates[symbolName] = SyncSynced
-			s.mu.Unlock()
-			logFn(fmt.Sprintf("[ACK] %s @ 0x%08X (%d bytes) SYNCED (attempt %d/%d)",
-				symbolName, addr, len(payload), attempt+1, totalAttempts))
-			return nil
-		} else {
-			lastErr = err
-			logFn(fmt.Sprintf("[RETRY %d/%d] %s @ 0x%08X failed: %v",
-				attempt+1, totalAttempts, symbolName, addr, err))
-			if attempt < maxRetries {
-				delayMS := retryDelaysMS[min(attempt, len(retryDelaysMS)-1)]
-				if delayMS > 0 && sleepFn != nil {
-					sleepFn(time.Duration(delayMS) * time.Millisecond)
-				}
-			}
-		}
-	}
-
+	// ACK received: snapshot original bytes (first touch only) and mirror to shadow_bin.
 	s.mu.Lock()
-	s.syncStates[symbolName] = SyncUnsynced
+	if _, saved := s.origSymBytes[symbolName]; !saved {
+		s.origSymBytes[symbolName] = slices.Clone(w.sym.Bytes())
+	}
+	_ = w.sym.SetData(slices.Clone(payload))
+	s.syncStates[symbolName] = SyncSynced
 	s.mu.Unlock()
-	logFn(fmt.Sprintf("[UNSYNCED] %s @ 0x%08X failed after %d attempts: %v (shadow_bin preserved at last ACKed state)",
-		symbolName, addr, totalAttempts, lastErr))
-	return fmt.Errorf("upload %s failed after %d attempts: %w", symbolName, totalAttempts, lastErr)
+	s.logFn(fmt.Sprintf("[ACK] %s @ 0x%08X (%d bytes) SYNCED (attempt %d/%d)",
+		symbolName, w.addr, len(payload), attempt, totalAttempts))
+	return nil
 }
 
 // WriteRuntimeSRAMWithRetry writes temporary runtime control bytes directly to
-// T7 SRAM with retry backoff WITHOUT modifying shadow_bin (so transient test
-// overrides such as BoostCal.ST_Enable=0 or BoostProt.PWMCalc=20 are never
-// persisted into a flashable shadow .bin). When allowDisarmed is true, the
-// write is permitted even if live tuning writes are disarmed (used for safety
-// restores).
+// T7 SRAM with retry backoff WITHOUT modifying shadow_bin (so transient
+// overrides such as the MaxAirmass clamp, BoostCal.ST_Enable=0 or
+// BoostProt.PWMCalc=20 are never persisted into a flashable shadow .bin). When
+// allowDisarmed is true, the write is permitted even if live tuning writes are
+// disarmed (used for safety restores).
 func (s *Session) WriteRuntimeSRAMWithRetry(symbolName string, payload []byte, maxRetries int, retryDelaysMS []int, allowDisarmed bool) error {
-	s.mu.Lock()
-	if s.disarmed && !allowDisarmed {
-		s.mu.Unlock()
-		return fmt.Errorf("live SRAM writes are disarmed")
-	}
-	if s.shadowFW == nil {
-		s.mu.Unlock()
-		return fmt.Errorf("no shadow binary loaded")
-	}
-	if s.writer == nil {
-		s.mu.Unlock()
-		return fmt.Errorf("no active ECU connection for SRAM write")
-	}
-	sym := s.shadowFW.GetByName(symbolName)
-	if sym == nil {
-		s.mu.Unlock()
-		return fmt.Errorf("symbol %s not found in loaded binary", symbolName)
-	}
-	addr, err := ResolveSRAMAddress(sym)
+	w, err := s.prepareWrite(symbolName, payload, allowDisarmed)
 	if err != nil {
-		s.mu.Unlock()
 		return err
 	}
-	if len(payload) != int(sym.Length) {
-		s.mu.Unlock()
-		return fmt.Errorf("symbol %s payload length %d != expected %d", symbolName, len(payload), sym.Length)
+	attempt, totalAttempts, err := s.send(w, maxRetries, retryDelaysMS, "RUNTIME RETRY")
+	if err != nil {
+		return fmt.Errorf("runtime SRAM write %s failed after %d attempts: %w", symbolName, attempt, err)
 	}
-	writer := s.writer
-	sleepFn := s.sleepFn
-	logFn := s.logFn
-	s.mu.Unlock()
-
-	if maxRetries < 0 {
-		maxRetries = DefaultMaxRetries
-	}
-	if len(retryDelaysMS) == 0 {
-		retryDelaysMS = DefaultRetryDelaysMS
-	}
-
-	var lastErr error
-	totalAttempts := maxRetries + 1
-	for attempt := 0; attempt < totalAttempts; attempt++ {
-		if err := writer.SetRAM(addr, payload); err == nil {
-			logFn(fmt.Sprintf("[RUNTIME ACK] %s @ 0x%08X (%d bytes) (attempt %d/%d)",
-				symbolName, addr, len(payload), attempt+1, totalAttempts))
-			return nil
-		} else {
-			lastErr = err
-			logFn(fmt.Sprintf("[RUNTIME RETRY %d/%d] %s @ 0x%08X failed: %v",
-				attempt+1, totalAttempts, symbolName, addr, err))
-			if attempt < maxRetries {
-				delayMS := retryDelaysMS[min(attempt, len(retryDelaysMS)-1)]
-				if delayMS > 0 && sleepFn != nil {
-					sleepFn(time.Duration(delayMS) * time.Millisecond)
-				}
-			}
-		}
-	}
-	return fmt.Errorf("runtime SRAM write %s failed after %d attempts: %w", symbolName, totalAttempts, lastErr)
+	s.logFn(fmt.Sprintf("[RUNTIME ACK] %s @ 0x%08X (%d bytes) (attempt %d/%d)",
+		symbolName, w.addr, len(payload), attempt, totalAttempts))
+	return nil
 }
 
 // UploadFloat64sWithBounds encodes values for symbolName (enforcing BFuelCal /
@@ -431,7 +420,8 @@ func (s *Session) VerifySRAMBytes(symbolName string, expected []byte) error {
 }
 
 // RevertAllToFlash writes the original flash bytes of every modified symbol
-// back to SRAM (including BstKnkCal.MaxAirmassAu/MaxAirmass and boost adaptation flags).
+// back to SRAM (including boost adaptation flags). Temporary overrides written
+// with WriteRuntimeSRAMWithRetry are restored by their owners instead.
 func (s *Session) RevertAllToFlash() error {
 	s.mu.Lock()
 	names := make([]string, 0, len(s.origSymBytes))

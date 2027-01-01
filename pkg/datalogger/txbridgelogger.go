@@ -36,9 +36,9 @@ type TxBridge struct {
 }
 
 func NewTxbridge(cfg Config, lw LogWriter) (*TxBridge, error) {
-	return &TxBridge{
-		BaseLogger: NewBaseLogger(cfg, lw),
-	}, nil
+	bl := NewBaseLogger(cfg, lw)
+	bl.ecuVersion.set("", cfg.ECU == "T7")
+	return &TxBridge{BaseLogger: bl}, nil
 }
 
 func (c *TxBridge) Start(ctx context.Context) error {

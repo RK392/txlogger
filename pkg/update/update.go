@@ -107,6 +107,7 @@ type Assets struct {
 	CreatedAt          time.Time   `json:"created_at"`
 	UpdatedAt          time.Time   `json:"updated_at"`
 	BrowserDownloadURL string      `json:"browser_download_url"`
+	Digest             string      `json:"digest"` // "sha256:<hex>", computed by GitHub on upload
 }
 
 func normalizeVersion(v string) string {

@@ -31,6 +31,9 @@ type T7 struct {
 	Latency   time.Duration // reply delay; 0 = reply synchronously inside Send
 	Log       func(string)  // optional wire trace
 
+	// Ident holds the identification fields service 0x1A answers, by field ID.
+	Ident map[byte]string
+
 	mu       sync.Mutex
 	bus      *gocan.Bus
 	symbols  map[int][]byte  // symbol number -> live value bytes
@@ -148,6 +151,12 @@ func (s *T7) handle(sid byte, p []byte) []byte {
 		}
 		s.unlocked = true
 		return []byte{0x67, level, t7kwp.SECURITY_ACCESS_ALLOWED}
+	case t7kwp.READ_ECU_IDENTIFICATION:
+		v, ok := s.Ident[p[0]]
+		if !ok {
+			return nrc(t7kwp.REQUEST_OUT_OF_RANGE)
+		}
+		return append([]byte{0x5A, p[0]}, v...)
 	case t7kwp.DYNAMICALLY_DEFINE_IDENTIFIER:
 		if !s.unlocked {
 			return nrc(t7kwp.SECURITY_ACCESS_DENIED_OR_REQUESTED)

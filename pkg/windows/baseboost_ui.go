@@ -48,11 +48,16 @@ func (mw *MainWindow) openBaseBoostCalibrator() {
 		return
 	}
 
-	var writer livetune.RAMWriter
-	if mw.dlc != nil {
-		writer = mw.dlc
+	// Writes are checked against the binary this window was opened with, even if
+	// another one is loaded later.
+	binVersion := t7BinVersion(origBytes)
+	ramWriter := func() livetune.RAMWriter {
+		if mw.dlc == nil {
+			return nil
+		}
+		return ecuWriter{IClient: mw.dlc, binVersion: binVersion}
 	}
-	session := livetune.NewSession(mw.filename, origBytes, shadowFW, writer, mw.Log)
+	session := livetune.NewSession(mw.filename, origBytes, shadowFW, ramWriter(), mw.Log)
 
 	var inner *multiwindow.InnerWindow
 	bbw, err := livetune.NewBaseBoostWidget(livetune.BaseBoostWidgetConfig{
@@ -64,12 +69,7 @@ func (mw *MainWindow) openBaseBoostCalibrator() {
 			wins := mw.wm.Windows()
 			return inner != nil && len(wins) > 0 && wins[len(wins)-1] == inner
 		},
-		GetRAMWriter: func() livetune.RAMWriter {
-			if mw.dlc != nil {
-				return mw.dlc
-			}
-			return nil
-		},
+		GetRAMWriter: ramWriter,
 		OnSaveShadow: func(s *livetune.Session) {
 			defaultDst := tuningpack.DefaultPatchedFilename(mw.filename, time.Now())
 			widgets.SaveFileInDir(mw.openBinDir(), func(dst string) {
@@ -127,5 +127,6 @@ func (mw *MainWindow) openBaseBoostCalibrator() {
 	inner = multiwindow.NewInnerWindowWithIcon(winTitle, bbw, theme.MediaPlayIcon())
 	inner.OnClose = bbw.Close
 	mw.wm.Add(inner)
+	mw.trackRestorer(bbw)
 	inner.Resize(fyne.NewSize(1080, 740).Min(mw.wm.Size()))
 }

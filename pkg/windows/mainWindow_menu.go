@@ -665,7 +665,7 @@ func (mw *MainWindow) openPgmMod() {
 		}
 		if mw.dlc != nil {
 			log.Printf("Saving Pgm_mod! to ECU $%X", symZ.SramOffset)
-			if err := mw.dlc.SetRAM(symZ.SramOffset, data); err != nil {
+			if err := mw.ecuWriter().SetRAM(symZ.SramOffset, data); err != nil {
 				return err
 			}
 			return nil
@@ -847,7 +847,7 @@ func (mw *MainWindow) newMapViewer(typ symbol.ECUType, mapName string, regionMap
 		if mw.dlc != nil && ecuLive && mw.settings.GetAutoSave() {
 			addr, b := ramWrite(symZ, ecuAddr, idx, value)
 			start := time.Now()
-			if err := mw.dlc.SetRAM(addr, b); err != nil {
+			if err := mw.ecuWriter().SetRAM(addr, b); err != nil {
 				mw.Error(err)
 				return
 			}
@@ -878,7 +878,7 @@ func (mw *MainWindow) newMapViewer(typ symbol.ECUType, mapName string, regionMap
 		}
 		start := time.Now()
 		addr, b := ramWrite(symZ, ecuAddr, 0, data)
-		if err := mw.dlc.SetRAM(addr, b); err != nil {
+		if err := mw.ecuWriter().SetRAM(addr, b); err != nil {
 			mw.Error(err)
 			return
 		}

@@ -330,13 +330,14 @@ func TestMaxAirmassClampAndRestore(t *testing.T) {
 	if !clamp.IsModified() {
 		t.Fatal("expected clamp.IsModified() == true")
 	}
-	for i, v := range symAu.Float64s() {
+	inECU := func(sym *symbol.Symbol) []float64 { return sym.BytesToFloat64s(writer.ram[sym.Address]) }
+	for i, v := range inECU(symAu) {
 		want := min(beforeAu[i], 660.0)
 		if v != want {
 			t.Fatalf("MaxAirmassAu[%d] = %v, want %v", i, v, want)
 		}
 	}
-	for i, v := range symMan.Float64s() {
+	for i, v := range inECU(symMan) {
 		want := min(beforeMan[i], 660.0)
 		if v != want {
 			t.Fatalf("MaxAirmass[%d] = %v, want %v", i, v, want)
@@ -353,12 +354,12 @@ func TestMaxAirmassClampAndRestore(t *testing.T) {
 	if clamp.IsModified() {
 		t.Fatal("expected clamp.IsModified() == false after restore")
 	}
-	for i, v := range symAu.Float64s() {
+	for i, v := range inECU(symAu) {
 		if v != beforeAu[i] {
 			t.Fatalf("restored MaxAirmassAu[%d] = %v, want %v", i, v, beforeAu[i])
 		}
 	}
-	for i, v := range symMan.Float64s() {
+	for i, v := range inECU(symMan) {
 		if v != beforeMan[i] {
 			t.Fatalf("restored MaxAirmass[%d] = %v, want %v", i, v, beforeMan[i])
 		}

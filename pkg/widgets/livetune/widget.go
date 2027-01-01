@@ -1,6 +1,7 @@
 package livetune
 
 import (
+	"errors"
 	"fmt"
 	"image/color"
 	"math"
@@ -45,6 +46,11 @@ type Widget struct {
 	gate      GearGateConfig
 	stepper   *Stepper
 	autoTuner *AutoTuner
+
+	// sramMu serializes whole SRAM sequences (upload, clamp, restore), so a stop
+	// waits for the write in flight and always has the last word. Take it before
+	// mu, never while holding mu.
+	sramMu sync.Mutex
 
 	// Live ebus capture state
 	mu              sync.Mutex
@@ -211,16 +217,84 @@ func (w *Widget) Close() {
 		cancel()
 	}
 	w.ebusCancels = nil
-	if w.clamp != nil && w.clamp.IsModified() {
-		w.refreshWriter()
-		w.session.Arm()
-		if err := w.clamp.RestoreOriginalMaxAirmass(); err != nil {
-			w.appendConsole("Failed to restore BstKnkCal.MaxAirmassAu/MaxAirmass on close: " + err.Error())
-			w.promptRestoreMaxAirDialog()
-		} else {
-			w.appendConsole("Restored original BstKnkCal.MaxAirmassAu/MaxAirmass to SRAM on close.")
-		}
+	w.session.Disarm()
+	if _, err := w.restoreMaxAir(); err != nil {
+		w.promptRestoreMaxAirDialog()
 	}
+}
+
+// NeedsRestore reports whether the ECU may still hold clamped MaxAirmass tables.
+func (w *Widget) NeedsRestore() bool { return w.clamp.IsModified() }
+
+// RestoreECU stops Auto-Tune and puts the original MaxAirmass tables back,
+// waiting for any SRAM write in progress. It does nothing if they are not clamped.
+func (w *Widget) RestoreECU() error {
+	w.stopAutoTune("")
+	w.session.Disarm()
+	_, err := w.restoreMaxAir()
+	return err
+}
+
+// restoreMaxAir restores the MaxAirmass tables if they are clamped, and reports
+// the result on the console.
+func (w *Widget) restoreMaxAir() (wasClamped bool, err error) {
+	w.sramMu.Lock()
+	defer w.sramMu.Unlock()
+	return w.restoreMaxAirLocked()
+}
+
+// restoreMaxAirLocked is restoreMaxAir for callers that hold sramMu.
+func (w *Widget) restoreMaxAirLocked() (wasClamped bool, err error) {
+	if !w.clamp.IsModified() {
+		return false, nil
+	}
+	w.refreshWriter()
+	if err := w.clamp.RestoreOriginalMaxAirmass(); err != nil {
+		w.appendConsole("FAILED to restore original BstKnkCal.MaxAirmassAu/MaxAirmass: " + err.Error())
+		return true, err
+	}
+	w.appendConsole("Restored original BstKnkCal.MaxAirmassAu/MaxAirmass to SRAM (verified).")
+	return true, nil
+}
+
+// manualSRAM re-arms live writes and runs one operator-requested SRAM operation.
+func (w *Widget) manualSRAM(op func() error) error {
+	w.sramMu.Lock()
+	defer w.sramMu.Unlock()
+	w.refreshWriter()
+	w.session.Arm()
+	return op()
+}
+
+// runAutoOp runs one SRAM operation of Auto-Tune session gen. It does nothing
+// if that session has been stopped, and never re-arms writes, so [Esc] and Stop
+// stay in force. If op fails, Auto-Tune stops and the MaxAirmass tables are
+// restored. It reports whether op ran and succeeded.
+func (w *Widget) runAutoOp(gen uint64, op func() error) bool {
+	w.sramMu.Lock()
+	defer w.sramMu.Unlock()
+	w.mu.Lock()
+	current := w.autoTuner.Active() && w.autoTuner.Generation() == gen
+	w.mu.Unlock()
+	if !current {
+		return false
+	}
+	w.refreshWriter()
+	err := op()
+	if err == nil {
+		return true
+	}
+	if !w.stopAutoTuneSession(gen, err.Error()) {
+		return false // stopped by the operator meanwhile, who is restoring
+	}
+	_, restoreErr := w.restoreMaxAirLocked()
+	fyne.Do(func() {
+		if restoreErr != nil {
+			w.promptRestoreMaxAirDialog()
+		}
+		w.refreshUI()
+	})
+	return false
 }
 
 func (w *Widget) appendConsole(msg string) {
@@ -245,9 +319,7 @@ func (w *Widget) refreshWriter() {
 
 func (w *Widget) wireStepperHooks() {
 	w.stepper.OnClampMaxAir = func(targetMgC float64) error {
-		w.refreshWriter()
-		w.session.Arm()
-		return w.clamp.ClampMaxAirmass(targetMgC)
+		return w.manualSRAM(func() error { return w.clamp.ClampMaxAirmass(targetMgC) })
 	}
 	w.stepper.OnStartCapture = func(targetMgC float64) {
 		w.mu.Lock()
@@ -264,14 +336,15 @@ func (w *Widget) wireStepperHooks() {
 		w.mu.Unlock()
 		w.computeProposals(samples, targetMgC)
 	}
+	upload := func(symbolName string, vals []float64) error {
+		return w.manualSRAM(func() error { return w.session.UploadFloat64sWithBounds(symbolName, vals) })
+	}
 	w.stepper.OnUploadSRAM = func() error {
-		w.refreshWriter()
-		w.session.Arm()
 		if w.stepper.Mode == ModeBoost {
 			if w.boostProposal.KnockBlocked {
 				return fmt.Errorf("blocked: %s", w.boostProposal.KnockReason)
 			}
-			return w.session.UploadFloat64sWithBounds("BoostCal.RegMap", w.boostProposal.ProposedRegMap)
+			return upload("BoostCal.RegMap", w.boostProposal.ProposedRegMap)
 		}
 		if w.fuelProposal.TargetBlocked {
 			return fmt.Errorf("blocked: %s", w.fuelProposal.TargetBlockReason)
@@ -283,7 +356,7 @@ func (w *Widget) wireStepperHooks() {
 		if fuelSym == "" {
 			fuelSym = "BFuelCal.Map"
 		}
-		return w.session.UploadFloat64sWithBounds(fuelSym, w.fuelProposal.ProposedMap)
+		return upload(fuelSym, w.fuelProposal.ProposedMap)
 	}
 	w.stepper.OnNudgeReview = func(mode TuneMode, delta float64) {
 		if mode == ModeBoost {
@@ -305,14 +378,10 @@ func (w *Widget) wireStepperHooks() {
 		w.mu.Lock()
 		w.capturing = false
 		w.mu.Unlock()
-		wasMod := w.clamp != nil && w.clamp.IsModified()
-		var restoreErr error
-		if wasMod {
-			w.refreshWriter()
-			w.session.Arm()
-			restoreErr = w.clamp.RestoreOriginalMaxAirmass()
-		}
+		// Disarm first: it cuts short the retries of a write in flight, and the
+		// restore is allowed while disarmed.
 		w.session.Disarm()
+		wasMod, restoreErr := w.restoreMaxAir()
 		return restoreErr, wasMod
 	}
 }
@@ -327,23 +396,21 @@ func (w *Widget) dispatchKey(key KeyAction) {
 	}
 }
 
+// promptRestoreMaxAirDialog tells the operator that the clamp is still in the
+// ECU and offers to retry the restore, until it works or they decline.
 func (w *Widget) promptRestoreMaxAirDialog() {
 	if w.cfg.ParentWindow == nil {
 		return
 	}
 	dialog.ShowConfirm(
-		"Restore Original MaxAirmass?",
-		"BstKnkCal.MaxAirmassAu / BstKnkCal.MaxAirmass were clamped during this Live Tune session.\nRestore the original tables to SRAM now?",
+		"MaxAirmass Not Restored",
+		"The original BstKnkCal.MaxAirmassAu / BstKnkCal.MaxAirmass could not be written back,\nso the ECU may still be running with the temporary airmass clamp.\n\nMake sure logging is running, then choose Yes to try again.",
 		func(yes bool) {
 			if !yes {
 				return
 			}
-			w.refreshWriter()
-			w.session.Arm()
-			if err := w.clamp.RestoreOriginalMaxAirmass(); err != nil {
-				w.appendConsole("Failed to restore BstKnkCal.MaxAirmassAu/MaxAirmass: " + err.Error())
-			} else {
-				w.appendConsole("Restored original BstKnkCal.MaxAirmassAu/MaxAirmass to SRAM.")
+			if _, err := w.restoreMaxAir(); err != nil {
+				w.promptRestoreMaxAirDialog()
 			}
 			w.refreshUI()
 		},
@@ -407,12 +474,12 @@ func (w *Widget) computeProposals(samples []PullSample, targetMgC float64) {
 	ethPct := w.activeEthanolPct(samples)
 	sel := w.resolveFuelTarget(ethPct)
 	if sel.Blocked {
-		w.fuelProposal = FuelProposal{
+		w.setFuelProposal(FuelProposal{
 			BlendWeight:       sel.BlendWeight,
 			TargetBlocked:     true,
 			TargetBlockReason: sel.Warning,
 			LastGatePill:      GateHoldTorqueCap,
-		}
+		})
 	} else {
 		targetSymName := sel.SymbolName
 		sym := fw.GetByName(targetSymName)
@@ -440,10 +507,10 @@ func (w *Widget) computeProposals(samples []PullSample, targetMgC float64) {
 			}
 			maxLoadPerRow := BlendedLiveMaxLoad(fw, yAxis, ethPct)
 			tgtLam := matrixbuilder.AutoTargetLambdaForAxesWithEthanol(xAxis, yAxis, maxLoadPerRow, sel.BlendWeight)
-			w.fuelProposal = ComputeLiveFuelProposalForTarget(
+			w.setFuelProposal(ComputeLiveFuelProposalForTarget(
 				samples, targetMgC, xAxis, yAxis, curMap, otherMap, tgtLam,
 				targetSymName, sel.BlendWeight, w.gate, w.cfg.Settings, w.session.MaxFuelStepPct,
-			)
+			))
 		}
 	}
 	// Boost proposal
@@ -463,12 +530,28 @@ func (w *Widget) computeProposals(samples []PullSample, targetMgC float64) {
 		if foldFrac <= 0 {
 			foldFrac = 0.60
 		}
-		w.boostProposal = ComputeLiveBoostProposal(
+		proposal := ComputeLiveBoostProposal(
 			samples, targetMgC, xAxis, yAxis, curReg,
 			w.gate, w.cfg.Settings, foldFrac, useFold, w.session.MaxBoostStepPWM,
 		)
-		w.boostProposal.HitPIDCells = ComputeHitPIDCells(samples, targetMgC, w.pidXSP, w.pidYSP, w.gate)
+		proposal.HitPIDCells = ComputeHitPIDCells(samples, targetMgC, w.pidXSP, w.pidYSP, w.gate)
+		w.mu.Lock()
+		w.boostProposal = proposal
+		w.mu.Unlock()
 	}
+}
+
+func (w *Widget) setFuelProposal(p FuelProposal) {
+	w.mu.Lock()
+	w.fuelProposal = p
+	w.mu.Unlock()
+}
+
+// proposals returns the latest proposals, which Auto-Tune replaces from its own goroutine.
+func (w *Widget) proposals() (FuelProposal, BoostProposal) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.fuelProposal, w.boostProposal
 }
 
 func (w *Widget) buildUI() {
@@ -493,12 +576,14 @@ func (w *Widget) buildUI() {
 
 	revertBtn := widget.NewButtonWithIcon("Revert All to Flash", theme.HistoryIcon(), func() {
 		w.stopAutoTune("Stopped Auto-Tune for Revert All to Flash")
-		w.refreshWriter()
-		if err := w.session.RevertAllToFlash(); err != nil {
+		w.session.Disarm() // cut short the retries of a write in flight
+		err := w.manualSRAM(func() error {
+			_, restoreErr := w.restoreMaxAirLocked()
+			return errors.Join(restoreErr, w.session.RevertAllToFlash())
+		})
+		if err != nil {
 			w.appendConsole("Revert error: " + err.Error())
 		} else {
-			w.clamp.modified = false
-			w.clamp.clampedTarget = 0
 			w.appendConsole("Reverted all modified symbols in SRAM (including BstKnkCal.MaxAirmassAu/MaxAirmass) back to original_bin.")
 		}
 		w.refreshUI()
@@ -553,9 +638,7 @@ func (w *Widget) buildUI() {
 		w.focusSelf()
 	})
 	clampNowBtn := widget.NewButtonWithIcon("Clamp MaxAirmass to Target", theme.UploadIcon(), func() {
-		w.refreshWriter()
-		w.session.Arm()
-		if err := w.clamp.ClampMaxAirmass(w.stepper.CurrentTargetMgC()); err != nil {
+		if err := w.stepper.OnClampMaxAir(w.stepper.CurrentTargetMgC()); err != nil {
 			w.appendConsole("MaxAirmass clamp error: " + err.Error())
 		} else {
 			w.appendConsole(fmt.Sprintf("Clamped BstKnkCal.MaxAirmassAu/MaxAirmass ceiling to <= %.0f mg/c (SRAM verified)", w.stepper.CurrentTargetMgC()))
@@ -564,12 +647,11 @@ func (w *Widget) buildUI() {
 		w.focusSelf()
 	})
 	restoreMaxAirBtn := widget.NewButtonWithIcon("Restore Original MaxAirmass", theme.ViewRefreshIcon(), func() {
-		w.refreshWriter()
-		w.session.Arm()
-		if err := w.clamp.RestoreOriginalMaxAirmass(); err != nil {
-			w.appendConsole("Restore MaxAirmass error: " + err.Error())
-		} else {
-			w.appendConsole("Restored original BstKnkCal.MaxAirmassAu/MaxAirmass to SRAM (verified).")
+		wasClamped, err := w.restoreMaxAir()
+		if err != nil {
+			w.promptRestoreMaxAirDialog()
+		} else if !wasClamped {
+			w.appendConsole("BstKnkCal.MaxAirmassAu/MaxAirmass are not clamped; nothing to restore.")
 		}
 		w.refreshUI()
 		w.focusSelf()
@@ -678,9 +760,8 @@ func (w *Widget) buildUI() {
 		}
 	}
 	w.freezeAdapCheck = widget.NewCheck("Freeze Boost Adaptation in SRAM (EnableBoostAdap=0, Adaption=0)", func(on bool) {
-		w.refreshWriter()
-		w.session.Arm()
-		if err := SetBoostAdaptationFrozen(w.session, on); err != nil {
+		err := w.manualSRAM(func() error { return SetBoostAdaptationFrozen(w.session, on) })
+		if err != nil {
 			w.appendConsole("Boost adaptation toggle error: " + err.Error())
 		} else if on {
 			w.appendConsole("Froze T7 boost adaptation in SRAM (EnableBoostAdap=0, Adaption=0).")
@@ -758,15 +839,18 @@ func (w *Widget) buildUI() {
 
 	makePIDNudge := func(sym string, label string, delta float64) *widget.Button {
 		return widget.NewButton(label, func() {
-			w.refreshWriter()
-			w.session.Arm()
-			cells := w.boostProposal.HitPIDCells
+			_, bp := w.proposals()
+			cells := bp.HitPIDCells
 			src := "last pull"
 			if len(cells) == 0 {
 				cells = selectedFallbackPIDCell()
 				src = "selected fallback"
 			}
-			nudged, err := NudgePIDMapCells(w.session, sym, cells, delta)
+			var nudged []PIDCellCoord
+			err := w.manualSRAM(func() (err error) {
+				nudged, err = NudgePIDMapCells(w.session, sym, cells, delta)
+				return err
+			})
 			if err != nil {
 				w.appendConsole(fmt.Sprintf("PID nudge %s failed: %v", sym, err))
 			} else {
@@ -916,6 +1000,8 @@ func (w *Widget) refreshUI() {
 		}
 	}
 
+	fp, bp := w.proposals()
+
 	// Update ethanol / fuel target readout and sync badge
 	ethPct := w.activeEthanolPct(nil)
 	fuelSel := w.resolveFuelTarget(ethPct)
@@ -927,7 +1013,7 @@ func (w *Widget) refreshUI() {
 		}
 	}
 	if w.pidTargetLbl != nil {
-		if n := len(w.boostProposal.HitPIDCells); n > 0 {
+		if n := len(bp.HitPIDCells); n > 0 {
 			w.pidTargetLbl.SetText(fmt.Sprintf("PID target: %d hit cell(s) from last pull", n))
 		} else if w.pidRPMSelect != nil && w.pidLoadDiffSelect != nil {
 			w.pidTargetLbl.SetText(fmt.Sprintf("PID target: fallback (%s RPM, %s mg/c)", w.pidRPMSelect.Selected, w.pidLoadDiffSelect.Selected))
@@ -994,7 +1080,6 @@ func (w *Widget) refreshUI() {
 	w.gearPillText.Refresh()
 
 	// Update Fuel & Boost diff summaries
-	fp := w.fuelProposal
 	if fp.TargetBlocked {
 		w.fuelSummaryLbl.SetText("⚠ BLOCKED: " + fp.TargetBlockReason)
 		w.fuelDiffLbl.SetText("")
@@ -1020,7 +1105,6 @@ func (w *Widget) refreshUI() {
 		w.fuelDiffLbl.SetText(sb.String())
 	}
 
-	bp := w.boostProposal
 	if bp.KnockDetected && bp.UpdatedCells == 0 {
 		w.boostSummaryLbl.SetText("⚠ " + bp.KnockWarning)
 	} else if bp.ValidSamples > 0 || bp.UpdatedCells > 0 {
@@ -1138,6 +1222,12 @@ func (w *Widget) toggleAutoTune() {
 	w.mu.Unlock()
 	if active {
 		w.stopAutoTune("Auto-Tune stopped by operator.")
+		w.session.Disarm() // cut short the retries of a write in flight
+		_, err := w.restoreMaxAir()
+		w.session.Arm()
+		if err != nil {
+			w.promptRestoreMaxAirDialog()
+		}
 		w.refreshUI()
 		return
 	}
@@ -1177,16 +1267,20 @@ func (w *Widget) startAutoTune() {
 		w.stepper.Mode, len(sortedCols), firstTarget))
 	w.refreshUI()
 
+	// Arm here rather than in the goroutine, which could undo an [Esc].
+	w.session.Arm()
 	go func() {
-		w.refreshWriter()
-		w.session.Arm()
-		if err := w.clamp.ClampMaxAirmass(firstTarget); err != nil {
-			w.stopAutoTune(fmt.Sprintf("AUTO-TUNE aborted: failed to clamp initial target %.0f mg/c: %v", firstTarget, err))
-			fyne.Do(w.refreshUI)
+		ok := w.runAutoOp(gen, func() error {
+			if err := w.clamp.ClampMaxAirmass(firstTarget); err != nil {
+				return fmt.Errorf("AUTO-TUNE aborted: failed to clamp initial target %.0f mg/c: %w", firstTarget, err)
+			}
+			return nil
+		})
+		if !ok {
 			return
 		}
 		w.mu.Lock()
-		_, _, _, _, ok := w.autoTuner.CompleteUpload(gen, false)
+		_, _, _, _, ok = w.autoTuner.CompleteUpload(gen, false)
 		w.mu.Unlock()
 		if !ok {
 			return
@@ -1204,6 +1298,23 @@ func (w *Widget) startAutoTune() {
 
 func (w *Widget) stopAutoTune(reason string) {
 	w.mu.Lock()
+	w.stopAutoTuneAndUnlock(reason)
+}
+
+// stopAutoTuneSession stops Auto-Tune only if session gen is still the running
+// one, and reports whether it was.
+func (w *Widget) stopAutoTuneSession(gen uint64, reason string) bool {
+	w.mu.Lock()
+	if !w.autoTuner.Active() || w.autoTuner.Generation() != gen {
+		w.mu.Unlock()
+		return false
+	}
+	w.stopAutoTuneAndUnlock(reason)
+	return true
+}
+
+// stopAutoTuneAndUnlock is called with mu held and releases it.
+func (w *Widget) stopAutoTuneAndUnlock(reason string) {
 	wasActive := w.autoTuner != nil && w.autoTuner.Active()
 	if w.autoTuner != nil {
 		w.autoTuner.Stop()
@@ -1282,11 +1393,13 @@ func (w *Widget) handleAutoTrigger(trig *AutoTuneTrigger) {
 	}
 
 	if outcome.ShouldUpload {
-		w.refreshWriter()
-		w.session.Arm()
-		if err := w.session.UploadFloat64sWithBounds(outcome.SymbolName, outcome.ProposedVals); err != nil {
-			w.stopAutoTune(fmt.Sprintf("AUTO-TUNE STOPPED: SRAM upload of %s failed (UNSYNCED): %v", outcome.SymbolName, err))
-			fyne.Do(w.refreshUI)
+		ok := w.runAutoOp(trig.Generation, func() error {
+			if err := w.session.UploadFloat64sWithBounds(outcome.SymbolName, outcome.ProposedVals); err != nil {
+				return fmt.Errorf("AUTO-TUNE STOPPED: SRAM upload of %s failed (UNSYNCED): %w", outcome.SymbolName, err)
+			}
+			return nil
+		})
+		if !ok {
 			return
 		}
 	}
@@ -1297,26 +1410,35 @@ func (w *Widget) handleAutoTrigger(trig *AutoTuneTrigger) {
 	// Hold current target column on knock or 0 valid gated samples (never stop/disarm on knock).
 	if !outcome.ShouldAdvance {
 		w.mu.Lock()
-		w.autoTuner.SetWarning(outcome.Warning)
-		_, _, _, _, _ = w.autoTuner.CompleteUpload(trig.Generation, false)
+		_, _, _, _, ok := w.autoTuner.CompleteUpload(trig.Generation, false)
+		if ok {
+			w.autoTuner.SetWarning(outcome.Warning)
+		}
 		w.mu.Unlock()
+		if !ok {
+			return
+		}
 		w.announceVoice(outcome.VoiceHoldMsg)
 		fyne.Do(w.refreshUI)
 		return
 	}
 
 	// Pull completed knock-free: clamp MaxAirmass ceiling to the next target in the sequence.
-	w.refreshWriter()
-	w.session.Arm()
-	if err := w.clamp.ClampMaxAirmass(nextTarget); err != nil {
-		w.stopAutoTune(fmt.Sprintf("AUTO-TUNE STOPPED: failed to clamp next target %.0f mg/c: %v", nextTarget, err))
-		fyne.Do(w.refreshUI)
+	clamped := w.runAutoOp(trig.Generation, func() error {
+		if err := w.clamp.ClampMaxAirmass(nextTarget); err != nil {
+			return fmt.Errorf("AUTO-TUNE STOPPED: failed to clamp next target %.0f mg/c: %w", nextTarget, err)
+		}
+		return nil
+	})
+	if !clamped {
 		return
 	}
 
 	w.mu.Lock()
-	w.autoTuner.SetWarning("")
 	colIdx, target, cycle, didWrap, ok := w.autoTuner.CompleteUpload(trig.Generation, true)
+	if ok {
+		w.autoTuner.SetWarning("")
+	}
 	w.mu.Unlock()
 	if !ok {
 		return

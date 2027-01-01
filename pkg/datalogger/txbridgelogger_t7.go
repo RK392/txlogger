@@ -45,6 +45,7 @@ func (c *TxBridge) t7(pctx context.Context, cl *gocan.Bus) error {
 	if err := initT7logging(ctx, kwp, c.Symbols, c.OnMessage); err != nil {
 		return fmt.Errorf("failed to init t7 logging: %w", err)
 	}
+	c.readT7Version(ctx, kwp)
 
 	var expectedPayloadSize uint16
 	for _, sym := range c.Symbols {

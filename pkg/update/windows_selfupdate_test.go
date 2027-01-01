@@ -159,8 +159,8 @@ func TestSelfUpdateWindowsNSISAndPortable(t *testing.T) {
 		TagName: "v2.2.4-rk.2",
 		HTMLURL: "https://github.com/RK392/txlogger/releases/tag/v2.2.4-rk.2",
 		Assets: []Assets{
-			{Name: windowsPortableAsset, BrowserDownloadURL: portableURL},
-			{Name: windowsSetupAsset, BrowserDownloadURL: setupURL},
+			{Name: windowsPortableAsset, BrowserDownloadURL: portableURL, Digest: digestOf(portableZip)},
+			{Name: windowsSetupAsset, BrowserDownloadURL: setupURL, Digest: digestOf(setupZip)},
 		},
 	}
 
@@ -238,6 +238,28 @@ func TestSelfUpdateWindowsNSISAndPortable(t *testing.T) {
 	if b, _ := os.ReadFile(setupPath); string(b) != "fake-nsis-installer" {
 		t.Errorf("setup exe = %q, want fake-nsis-installer", b)
 	}
+
+	// 3. Neither is used when the download does not match its checksum, or when
+	// the release has none.
+	for _, digest := range []string{digestOf([]byte("something else")), ""} {
+		rel.Assets[0].Digest, rel.Assets[1].Digest = digest, digest
+		if err := os.WriteFile(portExe, []byte("keep-me"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		launched = ""
+		for _, exe := range []string{portExe, nsisExe} {
+			windowsExecutablePath = func() (string, error) { return exe, nil }
+			if _, _, err := selfUpdateWindows(rel); err == nil || !strings.Contains(err.Error(), "checksum") {
+				t.Errorf("digest %q, %s: err = %v, want a checksum error", digest, filepath.Base(filepath.Dir(exe)), err)
+			}
+		}
+		if launched != "" {
+			t.Errorf("digest %q: installer was launched", digest)
+		}
+		if b, _ := os.ReadFile(portExe); string(b) != "keep-me" {
+			t.Errorf("digest %q: portable exe = %q, want it untouched", digest, b)
+		}
+	}
 }
 
 func TestCheckOnStartupAndWindowsUpdateDialog(t *testing.T) {
@@ -268,9 +290,9 @@ func TestCheckOnStartupAndWindowsUpdateDialog(t *testing.T) {
   "html_url": "https://github.com/RK392/txlogger/releases/tag/v2.2.4-rk.1",
   "prerelease": false,
   "assets": [
-    {"name": "txlogger.zip", "size": %d, "browser_download_url": %q}
+    {"name": "txlogger.zip", "size": %d, "browser_download_url": %q, "digest": %q}
   ]
-}`, len(portableZip), portableURL)
+}`, len(portableZip), portableURL, digestOf(portableZip))
 
 	serveFake(t, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.String() {

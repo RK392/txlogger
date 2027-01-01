@@ -22,7 +22,9 @@ type T7Client struct {
 }
 
 func NewT7(cfg Config, lw LogWriter) (IClient, error) {
-	return &T7Client{BaseLogger: NewBaseLogger(cfg, lw)}, nil
+	bl := NewBaseLogger(cfg, lw)
+	bl.ecuVersion.set("", true)
+	return &T7Client{BaseLogger: bl}, nil
 }
 
 // t7BroadcastIDs are the T7 CAN broadcast frames decodeT7Broadcast understands.
@@ -169,6 +171,7 @@ func (c *T7Client) Start(pctx context.Context) error {
 	if err := initT7logging(ctx, kwp, c.Symbols, c.OnMessage); err != nil {
 		return fmt.Errorf("failed to init t7 logging: %w", err)
 	}
+	c.readT7Version(ctx, kwp)
 
 	t := time.NewTicker(time.Second / time.Duration(c.Rate))
 	defer t.Stop()

@@ -49,6 +49,7 @@ type Config struct {
 	RemoteMode                int
 	ExperimentalT5FastLogging bool
 	SeedKey                   *t7kwp.SeedKey // T7: custom SecurityAccess pair, tried first
+	BinVersion                string         // T7: software version of the loaded binary, compared with the ECU's
 }
 
 type Client struct {

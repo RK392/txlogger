@@ -42,6 +42,8 @@ type BaseLogger struct {
 
 	r *relayserver.Client
 
+	ecuVersion softwareVersion // T7 only
+
 	Config
 }
 
